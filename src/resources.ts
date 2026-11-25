@@ -6,8 +6,9 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { ErrorCode, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema,
   McpError, ReadResourceRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { createGoogleDrive, GoogleSource, type GoogleDrive } from './google-drive.js';
 
-const Catalog = z.object({ resources: z.array(z.object({
+const ResourceMetadata = z.object({
   uri: z.string().max(256).refine(value => {
     try {
       const uri = new URL(value);
@@ -17,21 +18,28 @@ const Catalog = z.object({ resources: z.array(z.object({
   }, 'Expected a Mars resource URI without credentials, port, query, or fragment'),
   name: z.string().min(1),
   description: z.string(),
-  file: z.string().min(1).refine(value => !isAbsolute(value) && !win32.isAbsolute(value)
-    && !/[\\\0]/.test(value) && value.split('/').every(part => part !== '' && part !== '.' && part !== '..'),
-  'Expected a relative file path without traversal'),
   allowRoles: z.array(z.string().min(1)),
-}).strict()) }).strict();
+});
+const LocalFile = z.string().min(1).refine(value => !isAbsolute(value) && !win32.isAbsolute(value)
+  && !/[\\\0]/.test(value) && value.split('/').every(part => part !== '' && part !== '.' && part !== '..'),
+  'Expected a relative file path without traversal');
+const Entry = z.union([
+  ResourceMetadata.extend({ file: LocalFile }).strict(),
+  ResourceMetadata.extend({ google: GoogleSource }).strict(),
+]);
+const Catalog = z.object({ resources: z.array(Entry) }).strict();
 
 export interface MarsResourceOptions {
   resourceCatalogPath?: string;
   resourceRoot?: string;
+  googleServiceAccountJson?: string;
+  fetchGoogle?: typeof fetch;
 }
 
 interface MarsResource {
-  metadata: { uri: string; name: string; description: string; mimeType: string };
+  metadata: { uri: string; name: string; description: string; mimeType: string; webViewLink?: string };
   allowRoles: string[];
-  text: string;
+  read: () => string | Promise<string>;
 }
 
 const MAX_RESOURCE_BYTES = 65536;
@@ -61,7 +69,7 @@ function readResourceFile(root: string, file: string): string {
 }
 
 // Operators select one catalog/root pair. No client request supplies filesystem
-// paths. Each app snapshots its own policy and content together before serving.
+// paths. Each app snapshots its own policy and local content before serving.
 export function loadMarsResources(options: MarsResourceOptions = {}): readonly MarsResource[] {
   if ((options.resourceCatalogPath === undefined) !== (options.resourceRoot === undefined)) {
     throw new Error('Configure resourceCatalogPath and resourceRoot together');
@@ -75,9 +83,18 @@ export function loadMarsResources(options: MarsResourceOptions = {}): readonly M
     if (uris.has(uri)) throw new Error('Duplicate resource URI');
     uris.add(uri);
   }
-  return catalog.resources.map(({ file, allowRoles, ...metadata }) => ({
-    metadata: { ...metadata, mimeType: 'text/plain' }, allowRoles, text: readResourceFile(root, file),
-  }));
+  let googleDrive: GoogleDrive | undefined;
+  return catalog.resources.map(entry => {
+    const { uri, name, description, allowRoles } = entry;
+    const metadata = { uri, name, description };
+    if ('google' in entry) {
+      googleDrive ??= createGoogleDrive(options.googleServiceAccountJson, MAX_RESOURCE_BYTES, options.fetchGoogle);
+      const { webViewLink, mimeType, read } = googleDrive(entry.google);
+      return { metadata: { ...metadata, mimeType, webViewLink }, allowRoles, read };
+    }
+    const text = readResourceFile(root, entry.file);
+    return { metadata: { ...metadata, mimeType: 'text/plain' }, allowRoles, read: () => text };
+  });
 }
 
 export function registerMarsResources(server: McpServer, principal: AuthInfo, catalog: readonly MarsResource[]): void {
@@ -89,12 +106,19 @@ export function registerMarsResources(server: McpServer, principal: AuthInfo, ca
   const resources = visible.map(resource => resource.metadata);
 
   server.server.registerCapabilities({ resources: {} });
-  server.server.setRequestHandler(ListResourcesRequestSchema, async () => ({ resources }));
+  server.server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: resources.map(({ webViewLink, ...metadata }) => webViewLink
+      ? { ...metadata, _meta: { 'google.com/webViewLink': webViewLink } } : metadata),
+  }));
   server.server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));
   server.server.setRequestHandler(ReadResourceRequestSchema, async request => {
     const resource = visible.find(value => value.metadata.uri === request.params.uri);
     if (!resource) throw new McpError(ErrorCode.InvalidParams, 'Resource not found');
-    return { contents: [{ uri: resource.metadata.uri, mimeType: resource.metadata.mimeType, text: resource.text }] };
+    try {
+      return { contents: [{ uri: resource.metadata.uri, mimeType: resource.metadata.mimeType, text: await resource.read() }] };
+    } catch {
+      throw new McpError(ErrorCode.InternalError, 'Could not read Google Drive resource');
+    }
   });
 
   // Tools expose the same catalog for agents that do not implement MCP resources.
@@ -111,7 +135,12 @@ export function registerMarsResources(server: McpServer, principal: AuthInfo, ca
   }, async ({ uri }) => {
     const resource = visible.find(value => value.metadata.uri === uri);
     if (!resource) return { isError: true, content: [{ type: 'text', text: 'Resource not found' }] };
-    return { content: [{ type: 'text', text: resource.text }],
-      structuredContent: { uri, mimeType: resource.metadata.mimeType, text: resource.text } };
+    try {
+      const text = await resource.read();
+      return { content: [{ type: 'text', text }],
+        structuredContent: { uri, mimeType: resource.metadata.mimeType, text } };
+    } catch {
+      return { isError: true, content: [{ type: 'text', text: 'Could not read Google Drive resource' }] };
+    }
   });
 }

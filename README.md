@@ -2,7 +2,7 @@
 
 An authenticated MCP resource server for members' own agents. Express + TypeScript, official MCP SDK, stateless Streamable HTTP at `/mcp`.
 
-**Current scope:** Discord-backed authorization, hashed service principals, explicitly role-gated files, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. Local operators select an external catalog/context root; resource tools and native resources expose the same permitted documents. No private resource inventory is included.
+**Current scope:** Discord-backed authorization, hashed service principals, role-gated local files and Google Drive items, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. Resource tools and native resources expose the same authorized catalog. No private resource inventory is included.
 
 ## Local setup
 
@@ -106,7 +106,7 @@ Repeat login with an ordinary guild member without the role. Alternatively, remo
 
 Native MCP clients can use `resources/list`, `resources/read`, and `resources/templates/list` (empty). The helper-compatible `list_resources` / `read_resource` tools use the same authorized set. Client arguments and headers cannot grant roles, and file paths are never accepted from callers.
 
-The catalog's required `allowRoles` array permits any matching role; an empty list denies everyone. Policy and file contents are loaded together once per app startup, so restart after changing them. The image copies only the explicit synthetic file and demo catalog. **Do not put private documents in `resources/demo` or copy operator data into the image.**
+The catalog's required `allowRoles` array permits any matching role; an empty list denies everyone. Catalog policy and local file contents are loaded at startup, so restart after changing them. The image copies only the explicit synthetic file and demo catalog. **Do not put private documents in `resources/demo` or copy operator data into the image.**
 
 ## Local operator catalog
 
@@ -130,11 +130,45 @@ The external manifest uses the existing catalog shape. This example is entirely 
 }
 ```
 
-Place the corresponding UTF-8 text file at `notes/welcome.md` under the configured root. Entries support nested relative files, not filesystem paths supplied by clients. All files are returned as `text/plain`; each must be a regular file no larger than 64 KiB. The loader rejects absolute paths, traversal segments, symlink escapes, duplicate URIs, missing role policies, and malformed configuration before the app starts. A partial configuration fails closed rather than silently serving the demo. A custom catalog replaces, rather than merges with, the packaged catalog.
+Place the corresponding UTF-8 text file at `notes/welcome.md` under the configured root. Local entries support nested relative files, not filesystem paths supplied by clients. Local files are returned as `text/plain`; each must be a regular file no larger than 64 KiB. The loader rejects absolute paths, traversal segments, symlink escapes, duplicate URIs, missing role policies, and malformed configuration before the app starts. A partial configuration fails closed rather than silently serving the demo. A custom catalog replaces, rather than merges with, the packaged catalog.
 
-`createApp(config, { resourceCatalogPath, resourceRoot })` provides the same explicit local configuration for embedders/tests. The entrypoint alone reads the two environment variables; separate app instances retain independent snapshots. Discovery and both read paths share the exact same role-filtered set; hidden and unknown resources produce the same not-found response. There is no file-writing API, execution, directory browsing, role grant, or client-selectable root.
+`createApp(config, { resourceCatalogPath, resourceRoot })` provides the same explicit local configuration for embedders/tests. The entrypoint alone reads environment variables for the catalog; separate app instances retain independent snapshots. Discovery and both read paths share the exact same role-filtered set; hidden and unknown resources produce the same not-found response. There is no file-writing API, execution, directory browsing, role grant, or client-selectable root.
 
 Use only content and `allowRoles` policies the organizers have approved. Authentication alone does not authorize data exposure, and a local configuration is not approval for a production cutover. The Containerfile remains demo-only, with no operator mounts or data copies.
+
+## Add Google Drive items
+
+1. Enable the Google Drive API in a Google Cloud project and create a service account with a JSON key. Share only the intended Drive items with the service account's `client_email` as **Viewer**.
+2. Set `MARS_GOOGLE_SERVICE_ACCOUNT_JSON` to the full, compact JSON key. In a private `.env` file, wrap the one-line JSON value in single quotes and keep the `\n` escapes in `private_key`. Do not commit the key. Catalogs with Google entries fail at startup if the credential is missing or invalid.
+3. Add an entry like this to the `resources` array of your private catalog, alongside any local entries. Keep both catalog paths configured; the resource root can be an empty directory for a Drive-only catalog.
+
+```json
+{
+  "uri": "mars://example/arrivals",
+  "name": "Example arrivals",
+  "description": "Synthetic arrival schedule",
+  "allowRoles": ["member"],
+  "google": { "fileId": "example-sheet", "kind": "sheet" }
+}
+```
+
+Use the file ID from the Drive URL. Use `kind: "sheet"` for a Google Sheet, `"doc"` for a Google Doc, or `"file"` for metadata only. Set exactly one source per entry: `google` or `file`.
+
+Both discovery methods show authorized catalog names, descriptions, and links without contacting Google. `list_resources` returns items like:
+
+```json
+{
+  "uri": "mars://example/arrivals",
+  "name": "Example arrivals",
+  "description": "Synthetic arrival schedule",
+  "mimeType": "text/csv",
+  "webViewLink": "https://docs.google.com/spreadsheets/d/example-sheet/edit"
+}
+```
+
+Native `resources/list` puts the link in `_meta["google.com/webViewLink"]`. The link opens the original in Google Drive and does not grant access.
+
+Reads use the Google Drive API at request time: Sheets export the first tab as CSV, Docs export plain text, and other files return JSON metadata without downloading content. Text exports are capped at 64 KiB including a note when truncated; a truncated CSV preview may end mid-row. Successful reads are cached for 60 seconds; each Google request times out after five seconds. For embedders, pass `googleServiceAccountJson` to `createApp` alongside the catalog paths.
 
 ## Permissionless public contributions
 

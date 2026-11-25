@@ -19,20 +19,20 @@ function fixture(t: TestContext) {
   return { dir, root, catalogPath, entry, options: { resourceCatalogPath: catalogPath, resourceRoot: root } };
 }
 
-test('default catalog contains only the packaged synthetic demonstration', () => {
+test('default catalog contains only the packaged synthetic demonstration', async () => {
   const resources = loadMarsResources();
   assert.deepEqual(resources.map(resource => resource.metadata.uri), ['mars://demo/role-gated']);
-  assert.match(resources[0]!.text, /Copper Finch/);
+  assert.match(await resources[0]!.read(), /Copper Finch/);
 });
 
-test('custom catalog accepts ordinary Mars URIs and nested relative text files', t => {
+test('custom catalog accepts ordinary Mars URIs and nested relative text files', async t => {
   const f = fixture(t);
   const first = loadMarsResources(f.options);
-  assert.deepEqual(first, [{ metadata: { uri: f.entry.uri, name: f.entry.name, description: '', mimeType: 'text/plain' },
-    allowRoles: ['member'], text: 'Synthetic catalog fixture.' }]);
+  assert.deepEqual(first[0]!.metadata, { uri: f.entry.uri, name: f.entry.name, description: '', mimeType: 'text/plain' });
+  assert.deepEqual(first[0]!.allowRoles, ['member']);
   writeFileSync(join(f.root, 'notes', 'entry.md'), 'Updated synthetic fixture.');
-  assert.equal(first[0]!.text, 'Synthetic catalog fixture.');
-  assert.equal(loadMarsResources(f.options)[0]!.text, 'Updated synthetic fixture.');
+  assert.equal(await first[0]!.read(), 'Synthetic catalog fixture.');
+  assert.equal(await loadMarsResources(f.options)[0]!.read(), 'Updated synthetic fixture.');
   assert.equal(loadMarsResources()[0]!.metadata.uri, 'mars://demo/role-gated');
 });
 
@@ -56,7 +56,7 @@ test('relative entries reject traversal, absolute paths, and ambiguous separator
   }
 });
 
-test('symlink files and directories cannot escape the configured root', t => {
+test('symlink files and directories cannot escape the configured root', async t => {
   const f = fixture(t);
   // A similarly prefixed sibling must not pass a naive string-prefix check.
   const sibling = `${f.root}-outside`;
@@ -71,7 +71,7 @@ test('symlink files and directories cannot escape the configured root', t => {
   // Symlinks that stay inside the root do not broaden authority.
   symlinkSync(join(f.root, 'notes', 'entry.md'), join(f.root, 'inside-link.txt'));
   writeFileSync(f.catalogPath, JSON.stringify({ resources: [{ ...f.entry, file: 'inside-link.txt' }] }));
-  assert.equal(loadMarsResources(f.options)[0]!.text, 'Synthetic catalog fixture.');
+  assert.equal(await loadMarsResources(f.options)[0]!.read(), 'Synthetic catalog fixture.');
 });
 
 test('catalog rejects duplicate URIs and requires explicit role policy', t => {
@@ -90,11 +90,11 @@ test('catalog rejects duplicate URIs and requires explicit role policy', t => {
   }
 });
 
-test('resource size is bounded in bytes and only regular files are loaded', t => {
+test('resource size is bounded in bytes and only regular files are loaded', async t => {
   const f = fixture(t);
   const path = join(f.root, 'notes', 'entry.md');
   writeFileSync(path, Buffer.alloc(65536, 97));
-  assert.equal(Buffer.byteLength(loadMarsResources(f.options)[0]!.text), 65536);
+  assert.equal(Buffer.byteLength(await loadMarsResources(f.options)[0]!.read()), 65536);
   writeFileSync(path, Buffer.alloc(65537, 97));
   assert.throws(() => loadMarsResources(f.options), /exceeds 64 KiB/);
   writeFileSync(path, 'é'.repeat(32769));
