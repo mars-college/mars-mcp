@@ -41,7 +41,8 @@ export function registerIntegrationTools(server: McpServer, auth: AuthInfo, opti
     const items: { id: string; name: string; desiredGeneration: number }[] = [];
     let cursor: string | undefined;
     do {
-      const page = z.object({ items: z.array(z.object({ id: z.string(), name: z.string(), desiredGeneration: z.number().int().nonnegative() })),
+      // Cuelight omits desiredGeneration before a node's first assignment.
+      const page = z.object({ items: z.array(z.object({ id: z.string(), name: z.string(), desiredGeneration: z.number().int().nonnegative().default(0) })),
         page: z.object({ nextCursor: z.string().nullish() }).optional() })
         .parse(await cuelight(`/nodes?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`));
       items.push(...page.items);
@@ -74,7 +75,7 @@ export function registerIntegrationTools(server: McpServer, auth: AuthInfo, opti
     do {
       try {
         const status = z.object({
-          observedGeneration: z.number(), reportedAt: z.string(),
+          observedGeneration: z.number(), reportedAt: z.string().optional(),
           renderingReleaseDigest: z.string().nullish(),
           currentContent: z.object({ state: z.string(), releaseDigest: z.string().optional() }).passthrough().nullish(),
         }).passthrough().parse(await cuelight(`/nodes/${encodeURIComponent(target.id)}/status`));
@@ -83,11 +84,14 @@ export function registerIntegrationTools(server: McpServer, auth: AuthInfo, opti
           && status.renderingReleaseDigest === assignment.releaseDigest
           && status.currentContent?.releaseDigest === assignment.releaseDigest
           && status.currentContent.state === 'playing'
-          && Date.now() - Date.parse(status.reportedAt) < 30000;
+          && status.reportedAt !== undefined && Date.now() - Date.parse(status.reportedAt) < 30000;
         if (playing) break;
-      } catch {
-        reportError = 'Player report unavailable; assignment succeeded but playback is unconfirmed';
-        break;
+      } catch (error) {
+        // Newly enrolled screens have no status until their first report.
+        if (!(error instanceof Error && error.message === 'Upstream HTTP 404')) {
+          reportError = 'Player report unavailable; assignment succeeded but playback is unconfirmed';
+          break;
+        }
       }
       if (Date.now() >= deadline) break;
       await delay(1000);

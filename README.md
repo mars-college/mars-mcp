@@ -50,7 +50,8 @@ puppetmaster tools. Never use a Discord OAuth token as a permanent service token
 All integration tools require the `mars-2027` community role. Set `CUELIGHT_URL`
 to the control origin and `CUELIGHT_TOKEN` to a supported operator token scoped
 to `node_read,assignment_read,assignment_write,media_read,media_write`.
-`cuelight_nodes` lists human-readable node names. `cuelight_play {node,url}`
+`cuelight_nodes` lists human-readable node names, including newly paired
+screens that have no assignment yet (generation zero). `cuelight_play {node,url}`
 requires a unique case-insensitive exact name and assigns with generation/If-Match
 concurrency protection. Video URLs are extracted using the operator's pinned
 `CUELIGHT_YT_DLP` executable, downloaded as H264/AAC MP4 (maximum 720p,

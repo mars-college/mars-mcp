@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createApp } from '../src/app.js';
 import { hash } from '../src/auth-store.js';
@@ -72,6 +73,42 @@ test('Cuelight fake assigns web media by unique human name and forwards generati
   const wrapper = await fetch(`http://127.0.0.1:${address.port}/cuelight/youtube/jfKfPfyJRdk`);
   assert.equal(wrapper.status, 404);
   assert.equal((await fetch(`http://127.0.0.1:${address.port}/cuelight/youtube/not-valid`)).status, 404);
+});
+
+test('new Cuelight nodes can start at generation zero and report their first playback', async t => {
+  const videoOptions = await fakeExtractor(t, "console.error('Unsupported URL: fixture');process.exit(1)");
+  let reports = 0;
+  const fake: typeof fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/nodes?')) return Response.json({ items: [{ id: 'new-node', name: 'New screen' }], page: { nextCursor: null } });
+    if (url.includes('/media?')) return Response.json({ items: [] });
+    if (url.endsWith('/media')) return Response.json({ id: 'media', kind: 'web' });
+    if (url.endsWith('/assignment')) {
+      assert.equal(new Headers(init?.headers).get('If-Match'), '"generation:0"');
+      assert.deepEqual(JSON.parse(String(init?.body)), { mediaId: 'media', expectedGeneration: 0, deliveryMode: 'stream' });
+      return Response.json({ desiredGeneration: 1, releaseDigest: 'digest' }, { status: 201 });
+    }
+    assert(url.endsWith('/status'));
+    if (++reports === 1) return new Response('', { status: 404 });
+    return Response.json({ observedGeneration: 1, renderingReleaseDigest: 'digest',
+      currentContent: { state: 'playing', releaseDigest: 'digest' }, ...(reports > 2 ? { reportedAt: new Date().toISOString() } : {}) });
+  };
+  const { app, store } = createApp(config, { ...videoOptions, cuelightUrl: 'https://cuelight.invalid', cuelightToken: 'scoped', fetchIntegration: fake });
+  const server = createServer(app).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); store.close(); }); const address = server.address(); assert(address && typeof address !== 'string');
+  async function tool(name: string, args: Record<string, string>) {
+    const r = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST',
+      headers: { Authorization: 'Bearer fixture-bearer', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+    assert.equal(r.status, 200);
+    return r.text();
+  }
+  assert.match(await tool('cuelight_nodes', {}), /\\?"desiredGeneration\\?":0/);
+  const playback = await tool('cuelight_play', { node: 'New screen', url: 'https://example.com/video' });
+  assert.match(playback, /\\?"assignedGeneration\\?":1/);
+  assert.match(playback, /\\?"playing\\?":true/);
+  assert.equal(reports, 3);
 });
 
 test('video importer uploads real bytes, reuses source and digest, cleans scratch', async t => {
