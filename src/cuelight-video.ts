@@ -1,14 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createWriteStream } from 'node:fs';
 import { mkdtemp, mkdir, open, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_DURATION = 900;
 type Request = (path: string, method?: string, body?: unknown, headers?: Record<string, string>) => Promise<unknown>;
-export interface VideoOptions { ytDlpPath?: string; ffmpegPath?: string; videoScratchDir?: string }
+export interface VideoOptions { ytDlpPath?: string; ffmpegPath?: string; ffprobePath?: string; videoScratchDir?: string }
 const mediaSchema = z.object({ id: z.string(), kind: z.enum(['file', 'web']), tags: z.array(z.string()).optional(),
   artifact: z.object({ digest: z.string() }).passthrough().optional() }).passthrough();
 type Media = z.infer<typeof mediaSchema>;
@@ -21,6 +24,60 @@ async function extract(binary: string, args: string[], timeout: number): Promise
     throw new Error(`Video extractor failed${detail.killed ? ' (timeout)' : ''}; source may be unavailable or require authentication`);
   }
 }
+
+async function downloadDirectMp4(binary: string, args: string[], file: string, url: string): Promise<void> {
+  const signal = AbortSignal.timeout(120000);
+  // yt-dlp checks --max-filesize against Content-Length. Bound stdout too,
+  // so a chunked response cannot grow the scratch file beyond the limit.
+  const child = spawn(binary, [...args, '--max-filesize', String(MAX_BYTES),
+    '--quiet', '--no-progress', '-o', '-', '--', url], { signal, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'] });
+  let bytes = 0;
+  try {
+    const [[status]] = await Promise.all([
+      once(child, 'close'),
+      pipeline(child.stdout, async function* (chunks: AsyncIterable<Buffer>) {
+        for await (const chunk of chunks) {
+          bytes += chunk.length;
+          if (bytes > MAX_BYTES) throw new Error('Video size exceeds 256 MiB');
+          yield chunk;
+        }
+      }, createWriteStream(file), { signal }),
+    ]);
+    if (status !== 0) throw new Error('Video download failed');
+  } catch {
+    if (bytes > MAX_BYTES) throw new Error('Video size exceeds 256 MiB');
+    throw new Error(signal.aborted ? 'Video download timed out' : 'Video download failed');
+  } finally {
+    child.kill('SIGKILL');
+  }
+}
+
+async function validateDirectMp4(binary: string, file: string, timeout: number): Promise<void> {
+  let probe;
+  try {
+    const { stdout } = await runFile(binary, ['-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov',
+      '-show_entries', 'format=duration:stream=codec_type,codec_name,height:stream_disposition=attached_pic',
+      '-of', 'json', file], { timeout, maxBuffer: 64 * 1024 });
+    probe = z.object({
+      format: z.object({ duration: z.string().optional() }),
+      streams: z.array(z.object({ codec_type: z.string(), codec_name: z.string().optional(),
+        height: z.number().int().positive().optional(), disposition: z.object({ attached_pic: z.number() }).optional() })),
+    }).parse(JSON.parse(stdout));
+  } catch {
+    throw new Error('Video could not be inspected as MP4; check the file and ffprobe configuration');
+  }
+  const duration = Number(probe.format.duration);
+  if (!Number.isFinite(duration) || duration <= 0 || duration > MAX_DURATION) {
+    throw new Error('Video duration exceeds 900 seconds or is unknown');
+  }
+  const video = probe.streams.filter(stream => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
+  if (!video.length || video.some(stream => stream.codec_name !== 'h264')) throw new Error('Video must use H.264');
+  if (video.some(stream => !stream.height || stream.height > 720)) throw new Error('Video height must be at most 720 pixels');
+  if (probe.streams.some(stream => stream.codec_type === 'audio' && stream.codec_name !== 'aac')) {
+    throw new Error('Video audio must use AAC or be absent');
+  }
+}
+
 export async function videoMedia(url: string, options: VideoOptions, upstream: Request, send: typeof fetch, base?: string, token?: string): Promise<Media> {
   if (!options.ytDlpPath || !options.videoScratchDir) throw new Error('Video importer is not configured');
   const deadline = Date.now() + 210000;
@@ -41,28 +98,41 @@ export async function videoMedia(url: string, options: VideoOptions, upstream: R
   } while (cursor);
   const reused = existing.find(media => media.tags?.includes(tag));
   if (reused) return reused;
+  const source = new URL(url);
+  const directMp4 = source.protocol === 'https:' && /\.mp4$/i.test(source.pathname);
   const common = ['--ignore-config', '--no-playlist', '--no-warnings', '--socket-timeout', '15', '--retries', '1',
-    '-f', 'bv[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a][height<=720]'];
+    '-f', directMp4 ? 'b*[ext=mp4][protocol=https]'
+      : 'bv[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a][height<=720]'];
   let metadata: { duration?: number | null; is_live?: boolean; title?: string; filesize?: number | null; filesize_approx?: number | null };
   try {
     metadata = z.object({ duration: z.number().nullish(), is_live: z.boolean().optional(), title: z.string().optional(),
       filesize: z.number().nullish(), filesize_approx: z.number().nullish() }).parse(JSON.parse(
         await extract(options.ytDlpPath, [...common, '--dump-single-json', '--skip-download', '--', url], 30000)));
   } catch (error) {
-    if (error instanceof Error && error.message === 'Unsupported video URL') return mediaSchema.parse(await request('/media', 'POST', { kind: 'web', url, title: `Mars · ${url}` }));
+    if (error instanceof Error && error.message === 'Unsupported video URL') {
+      if (directMp4) throw new Error('Video URL did not return an MP4');
+      return mediaSchema.parse(await request('/media', 'POST', { kind: 'web', url, title: `Mars · ${url}` }));
+    }
     throw error;
   }
-  if (metadata.is_live || !metadata.duration || metadata.duration > MAX_DURATION) throw new Error('Video duration exceeds 900 seconds, is unknown, or is live');
+  if (metadata.is_live || (!directMp4 && !metadata.duration) || (metadata.duration ?? 0) > MAX_DURATION) {
+    throw new Error('Video duration exceeds 900 seconds, is unknown, or is live');
+  }
   if ((metadata.filesize ?? metadata.filesize_approx ?? 0) > MAX_BYTES) throw new Error('Video size exceeds 256 MiB');
   await mkdir(options.videoScratchDir, { recursive: true, mode: 0o700 });
   const scratch = await mkdtemp(join(options.videoScratchDir, 'video-'));
   try {
     const file = join(scratch, 'video.mp4');
-    await extract(options.ytDlpPath, [...common, '--ffmpeg-location', options.ffmpegPath ?? 'ffmpeg',
-      '--merge-output-format', 'mp4', '--max-filesize', String(MAX_BYTES),
-      '--match-filter', `duration <= ${MAX_DURATION} & !is_live`, '-o', file, '--', url], 120000);
+    if (directMp4) {
+      await downloadDirectMp4(options.ytDlpPath, common, file, url);
+    } else {
+      await extract(options.ytDlpPath, [...common, '--ffmpeg-location', options.ffmpegPath ?? 'ffmpeg',
+        '--merge-output-format', 'mp4', '--max-filesize', String(MAX_BYTES),
+        '--match-filter', `duration <= ${MAX_DURATION} & !is_live`, '-o', file, '--', url], 120000);
+    }
     const size = (await stat(file).catch(() => { throw new Error('Video size limit prevented download or extractor produced no MP4'); })).size;
     if (size > MAX_BYTES || size === 0) throw new Error('Video size exceeds 256 MiB or file is empty');
+    if (directMp4) await validateDirectMp4(options.ffprobePath ?? 'ffprobe', file, remaining());
     const handle = await open(file, 'r');
     const hash = createHash('sha256');
     for await (const chunk of handle.createReadStream()) hash.update(chunk);

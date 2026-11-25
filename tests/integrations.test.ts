@@ -118,6 +118,59 @@ test('video importer rejects oversized downloaded file and cleans scratch', asyn
   assert.deepEqual(await readdir(options.videoScratchDir), []);
 });
 
+for (const [name, duration, videoCodec, height, audioCodec, error] of [
+  ['accepts silent H.264', '900', 'h264', 720, undefined, undefined],
+  ['accepts AAC audio', '42', 'h264', 720, 'aac', undefined],
+  ['rejects excess duration', '900.01', 'h264', 720, 'aac', /Video duration exceeds/],
+  ['rejects the wrong video codec', '30', 'hevc', 720, 'aac', /Video must use H\.264/],
+  ['rejects the wrong audio codec', '30', 'h264', 720, 'opus', /Video audio must use AAC/],
+  ['rejects excess height', '30', 'h264', 1080, 'aac', /Video height must be at most 720/],
+] as const) test(`direct HTTPS MP4 ${name} with missing extractor metadata`, async t => {
+  const options = await fakeExtractor(t, `
+    const assert = require('node:assert/strict');
+    assert.equal(a[a.indexOf('-f') + 1], 'b*[ext=mp4][protocol=https]');
+    if (a.includes('--dump-single-json')) console.log(JSON.stringify({title:'Direct fixture'}));
+    else {
+      assert.equal(a[a.indexOf('-o') + 1], '-');
+      assert.equal(a[a.indexOf('--max-filesize') + 1], '268435456');
+      assert(!a.includes('--match-filter'));
+      process.stdout.write('fixture-mp4');
+    }
+  `);
+  const ffprobePath = join(options.videoScratchDir, '..', 'ffprobe');
+  const streams = [{ codec_type: 'video', codec_name: videoCodec, height },
+    ...(audioCodec ? [{ codec_type: 'audio', codec_name: audioCodec }] : [])];
+  await writeFile(ffprobePath, `#!/usr/bin/env node
+const assert = require('node:assert/strict');
+assert.equal(require('node:fs').readFileSync(process.argv.at(-1), 'utf8'), 'fixture-mp4');
+console.log(${JSON.stringify(JSON.stringify({ format: { duration }, streams }))});
+`, { mode: 0o700 });
+  const calls: string[] = [];
+  const request = async (path: string) => {
+    if (path.startsWith('/media?')) return { items: [] };
+    calls.push(path);
+    if (path === '/uploads') return { id: 'upload' };
+    if (path === '/uploads/upload/complete') return { id: 'asset' };
+    assert.equal(path, '/media');
+    return { id: 'direct-mp4', kind: 'file' };
+  };
+  const send: typeof fetch = async (_input, init) => {
+    assert.equal(Buffer.from(init?.body as Uint8Array).toString(), 'fixture-mp4');
+    calls.push('PATCH');
+    return new Response(null, { status: 204 });
+  };
+  const imported = videoMedia('https://example.org/fixture.mp4?token=fixture', { ...options, ffprobePath },
+    request, send, 'https://example.org', 'scoped');
+  if (error) {
+    await assert.rejects(imported, error);
+    assert.deepEqual(calls, []);
+  } else {
+    assert.equal((await imported).id, 'direct-mp4');
+    assert.deepEqual(calls, ['/uploads', 'PATCH', '/uploads/upload/complete', '/media']);
+  }
+  assert.deepEqual(await readdir(options.videoScratchDir), []);
+});
+
 test('puppet tools use authenticated numeric Discord subject and gateway bearer for every operation', async t => {
   const calls: { url: string; method?: string; body?: Record<string, unknown> }[] = [];
   const fake: typeof fetch = async (input, init) => {

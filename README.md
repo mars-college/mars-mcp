@@ -59,9 +59,13 @@ and stored as **file** media. Source-URL tags and content digests reuse existing
 library media. Extractor failures are errors, never disguised as web playback;
 only explicitly unsupported URLs retain the web-item path.
 Set `CUELIGHT_VIDEO_SCRATCH` to a private service state directory and
-`CUELIGHT_FFMPEG` to the ffmpeg executable. Scratch files are removed on success
-and failure. Install a pinned yt-dlp release in the service data directory,
-verify its release SHA-256, and configure its absolute path in private runtime env.
+`CUELIGHT_FFMPEG` to the ffmpeg executable. Direct HTTPS `.mp4` downloads are
+checked locally with `ffprobe` before upload, even when the source omits
+metadata. They must use H.264 video and either AAC audio or no audio.
+Set `CUELIGHT_FFPROBE` if `ffprobe` is not on the service's `PATH`.
+Scratch files are removed on success and failure. Install a pinned yt-dlp
+release in the service data directory, verify its release SHA-256, and
+configure its absolute path in private runtime env.
 No system-wide install or Cuelight source modification is required.
 Downloads block with bounded subprocess timeouts (30 seconds metadata,
 120 seconds download, 210-second import deadline checked before requests);

@@ -17,6 +17,7 @@ export function integrationEnvironment(): IntegrationOptions {
   return { cuelightUrl: process.env.CUELIGHT_URL, cuelightToken: process.env.CUELIGHT_TOKEN,
     gatewayUrl: process.env.MARS_GATEWAY_URL, gatewayToken: process.env.MARS_GATEWAY_TOKEN,
     ytDlpPath: process.env.CUELIGHT_YT_DLP, ffmpegPath: process.env.CUELIGHT_FFMPEG,
+    ffprobePath: process.env.CUELIGHT_FFPROBE,
     videoScratchDir: process.env.CUELIGHT_VIDEO_SCRATCH };
 }
 
