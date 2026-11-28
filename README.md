@@ -2,7 +2,7 @@
 
 An authenticated MCP resource server for members' own agents. Express + TypeScript, official MCP SDK, stateless Streamable HTTP at `/mcp`.
 
-**Current scope:** Discord-backed authorization, hashed service principals, role-gated local files and Google Drive items, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. Resource tools and native resources expose the same authorized catalog. No private resource inventory is included.
+**Current scope:** Discord-backed authorization, hashed service principals, versioned cohort files, an operator catalog, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. No private resource inventory is included.
 
 ## Local setup
 
@@ -85,6 +85,24 @@ argument. The gateway enforces ownership and permitted output channels.
 Upstream failures are tool errors without exposing credentials or upstream bodies.
 
 
+## Shared cohort files
+
+Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volume, outside the checkout. Run one MCP process per directory. `MARS_FILES_ROLE` defaults to `mars-2027`; map its Discord ID to that name in `DISCORD_ROLE_MAP`. Members with that role can sign in at `/files` to read Markdown and CSV or download the original. Raw Markdown HTML and images are not rendered. Sessions are HttpOnly, SameSite=Lax and Secure on HTTPS; the role snapshot expires at the same `AUTH_SESSION_TTL` as MCP access. Switching Discord guilds invalidates prior authorization.
+
+| MCP tool | Arguments |
+|---|---|
+| `files_list` | None; returns names and protected web links |
+| `files_read` | `name` |
+| `files_history` | `name`, optional `before` version; newest first |
+| `files_write` | `name`, `text` (create or replace) |
+| `files_append_row` | `name`, `cells` (one string per existing header column) |
+| `files_delete` | `name` (hide from current view, retain history) |
+| `files_restore` | `name`, `version` (copy an older version forward) |
+
+Read, list and history require the cohort role. Mutations require the `mars-agents` service principal, not a user OAuth token or another cohort service. The trusted gateway adds `discordUserId` from the Discord event for mutations. Files are visible under `mars://files/` in `list_resources` and native MCP resources; both paths enforce the same role.
+
+Names are flat: start with a letter or digit, then letters, digits, `_` or `-` (up to 80 characters before `.md` or `.csv`). Files must be UTF-8 text, at most 64 KiB; CSV has at most 1,000 rows and 64 columns. Up to 200 files can be active. Each successful mutation adds an immutable version; preserve the whole directory in backups. Do not edit revision files by hand.
+
 ## Role-gated file demonstration
 
 The catalog definition is `config/mars/resources.json`. It grants the `demo-reader` community role access to `mars://demo/role-gated`, backed by `resources/demo/role-gated.txt`. That file contains invented "Copper Finch" telescope notes, not community history.
@@ -137,7 +155,7 @@ The external manifest uses the existing catalog shape. This example is entirely 
 
 Place the corresponding UTF-8 text file at `notes/welcome.md` under the configured root. Local entries support nested relative files, not filesystem paths supplied by clients. Local files are returned as `text/plain`; each must be a regular file no larger than 64 KiB. The loader rejects absolute paths, traversal segments, symlink escapes, duplicate URIs, missing role policies, and malformed configuration before the app starts. A partial configuration fails closed rather than silently serving the demo. A custom catalog replaces, rather than merges with, the packaged catalog.
 
-`createApp(config, { resourceCatalogPath, resourceRoot })` provides the same explicit local configuration for embedders/tests. The entrypoint alone reads environment variables for the catalog; separate app instances retain independent snapshots. Discovery and both read paths share the exact same role-filtered set; hidden and unknown resources produce the same not-found response. There is no file-writing API, execution, directory browsing, role grant, or client-selectable root.
+`createApp(config, { resourceCatalogPath, resourceRoot })` provides the same explicit local configuration for embedders/tests. The entrypoint alone reads environment variables for the catalog; separate app instances retain independent snapshots. Discovery and both read paths share the exact same role-filtered set; hidden and unknown resources produce the same not-found response. The operator catalog itself is read-only.
 
 Use only content and `allowRoles` policies the organizers have approved. Authentication alone does not authorize data exposure, and a local configuration is not approval for a production cutover. The Containerfile remains demo-only, with no operator mounts or data copies.
 

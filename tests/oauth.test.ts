@@ -45,7 +45,7 @@ test('public OAuth registration, authorization, exchange, persistence and revoca
   assert.equal(provider.clientsStore.getClient('mars-agent-helper'), undefined);
   const verifier = secret();
   const challenge = createHash('sha256').update(verifier).digest('base64url');
-  const principal: Principal = { subject: 'discord:123', username: 'martian', roles: ['student'], membershipAt: now() - 100 };
+  const principal: Principal = { subject: 'discord:123', guildId: config.discordGuildId, username: 'martian', roles: ['student'], membershipAt: now() - 100 };
   const authorize = (changes: Record<string, string> = {}) => {
     const query = new URLSearchParams({ client_id: client.client_id, response_type: 'code', redirect_uri: metadata.redirect_uris[0]!, code_challenge: challenge, code_challenge_method: 'S256', scope: 'mars.read', resource: config.resource, ...changes });
     return fetch(`${origin}/authorize?${query}`, { redirect: 'manual' });

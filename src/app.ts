@@ -12,13 +12,21 @@ import type { AuthConfig } from './auth-types.js';
 import { registerMarsTools } from './tools.js';
 import { loadMarsResources, registerMarsResources, type MarsResourceOptions } from './resources.js';
 import { registerIntegrationTools, integrationEnvironment, type IntegrationOptions } from './integrations.js';
+import { SharedFiles, registerFileTools } from './shared-files.js';
+import { filesRouter } from './files-web.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
 const SCOPES = ['mars.read'];
 
-export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & { fetchDiscord?: typeof fetch } = {}) {
+export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & {
+  fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
+} = {}) {
   const catalog = loadMarsResources(options);
+  const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
+  if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
+    throw new Error('The mars://files/ resource namespace is reserved for shared files');
+  }
   const store = new AuthStore(config.databasePath);
   const provider = new MarsAuthProvider(store, config);
   const app = express();
@@ -60,7 +68,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   });
   app.use(mcpAuthRouter(oauthOptions));
   app.use('/auth', deviceAuthRouter(store, config, provider));
-  app.use('/auth', browserAuthRouter(store, config, options.fetchDiscord));
+  app.use('/auth', browserAuthRouter(store, config, options.fetchDiscord, files?.role));
+  if (files) app.use('/files', filesRouter(store, config, files));
 
   // Browser MCP clients use explicit bearer credentials, never ambient cookies.
   app.use('/mcp', (req, res, next) => {
@@ -80,7 +89,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
     const server = new McpServer({ name: SERVICE, version: VERSION }, { capabilities: { tools: {} } });
     registerMarsTools(server);
-    registerMarsResources(server, req.auth!, catalog);
+    registerMarsResources(server, req.auth!, catalog, files);
+    if (files) registerFileTools(server, req.auth!, files);
     registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.

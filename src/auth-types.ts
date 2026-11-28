@@ -14,13 +14,14 @@ export interface AuthConfig {
 
 export interface Principal {
   subject: string;
+  guildId: string;
   username: string;
   roles: string[];
   membershipAt: number;
 }
 
 export interface LoginFlow {
-  kind: 'oauth' | 'device';
+  kind: 'oauth' | 'device' | 'files';
   clientId: string;
   clientName: string;
   resource: string;

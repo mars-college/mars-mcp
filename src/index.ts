@@ -12,6 +12,8 @@ const { app, store } = createApp(config, {
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
+  filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
+  cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
 });
 if (!discordConfigured(config)) console.warn('[mars-mcp] Discord authentication is not configured; new logins are disabled');
 const server = app.listen(port, host, () => {

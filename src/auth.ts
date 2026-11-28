@@ -111,7 +111,8 @@ export class MarsAuthProvider implements OAuthServerProvider {
   issueAccess(clientId: string, principal: Principal): OAuthTokens {
     const time = now();
     const expiresAt = principal.membershipAt + Math.min(this.config.sessionTtl, 900);
-    if (!Number.isSafeInteger(expiresAt) || expiresAt <= time || principal.membershipAt > time) throw new InvalidGrantError('Membership authorization has expired');
+    if (principal.guildId !== this.config.discordGuildId || !Number.isSafeInteger(expiresAt) ||
+        expiresAt <= time || principal.membershipAt > time) throw new InvalidGrantError('Membership authorization has expired');
     const token = secret();
     const access: StoredAccess = { clientId, resource: this.config.resource, scopes: [SCOPE], principal, expiresAt };
     this.store.put('access', hash(token), access, expiresAt);
@@ -125,7 +126,8 @@ export class MarsAuthProvider implements OAuthServerProvider {
       resource: new URL(this.config.resource),
       extra: { subject: `service:${service.name}`, roles: [...service.roles] } };
     const entry = this.store.get<StoredAccess>('access', hash(token));
-    if (!entry || entry.resource !== this.config.resource || entry.expiresAt <= now()) throw new InvalidTokenError('Invalid or expired access token');
+    if (!entry || entry.principal.guildId !== this.config.discordGuildId ||
+        entry.resource !== this.config.resource || entry.expiresAt <= now()) throw new InvalidTokenError('Invalid or expired access token');
     return { token, clientId: entry.clientId, scopes: entry.scopes, expiresAt: entry.expiresAt,
       resource: new URL(entry.resource), extra: { ...entry.principal } };
   }

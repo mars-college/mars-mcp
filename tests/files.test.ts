@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { createApp } from '../src/app.js';
+import type { AuthConfig } from '../src/auth-types.js';
+import { parseSharedCsv, SharedFiles } from '../src/shared-files.js';
+
+const cohort = 'field-term';
+const writer = 'synthetic-files-writer';
+const reader = 'synthetic-files-reader';
+const digest = (token: string) => createHash('sha256').update(token).digest('hex');
+
+test('shared files survive restart, reject invalid paths and preserve previous CSV bytes', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mars-files-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const issuer = 'https://mcp.example.invalid';
+  const files = new SharedFiles(root, cohort, issuer);
+  for (const name of ['../notes.md', 'a/b.csv', '/var/file.md', 'win\\file.md', '.hidden.md', 'report.html']) {
+    assert.throws(() => files.write(name, 'text'));
+  }
+  assert.throws(() => files.write('binary.md', 'a\u0000b'), /UTF-8/);
+  assert.throws(() => files.write('large.md', 'é'.repeat(32769)), /64 KiB/);
+  assert.throws(() => files.write('empty.csv', 'header,more\none'), /columns/);
+  assert.throws(() => files.write('many.csv', 'one\n'.repeat(1001)), /1000 rows/);
+  const original = 'Name,"Time\n(approx.)"\r\nSample,10:00';
+  assert.equal(files.write('arrivals.csv', original, '701').version, 1);
+  assert.throws(() => files.append('arrivals.csv', ['Sample']), /2 columns/);
+  assert.equal(files.append('arrivals.csv', ['A, "quote"', 'Later\ntoday'], '702').version, 2);
+  assert.deepEqual(parseSharedCsv(files.read('arrivals.csv')), [['Name', 'Time\n(approx.)'], ['Sample', '10:00'], ['A, "quote"', 'Later\ntoday']]);
+  assert.equal(files.delete('arrivals.csv', '703').version, 3);
+  assert.deepEqual(files.list(), []);
+  const restarted = new SharedFiles(root, cohort, issuer);
+  assert.throws(() => restarted.read('arrivals.csv'), /not found/i);
+  assert.deepEqual(restarted.history('arrivals.csv').versions.map(v => [v.version, v.operation, v.discordUserId]),
+    [[3, 'delete', '703'], [2, 'append', '702'], [1, 'write', '701']]);
+  assert.throws(() => restarted.restore('arrivals.csv', 3), /Version not found/);
+  assert.equal(restarted.restore('arrivals.csv', 1).version, 4);
+  assert.equal(restarted.read('arrivals.csv'), original);
+  symlinkSync(root, join(root, 'linked.md'));
+  assert.throws(() => new SharedFiles(root, cohort, issuer), /Invalid shared file directory/);
+});
+
+test('browser OAuth protects rendered and raw files while only mars-agents can write through MCP', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mars-files-http-'));
+  const server = createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: ':memory:',
+    discordClientId: '1', discordClientSecret: 'secret', discordGuildId: '3', sessionTtl: 900, roleMap: { '55': cohort },
+    servicePrincipals: [{ name: 'mars-agents', tokenSha256: digest(writer), roles: [cohort] },
+      { name: 'reader', tokenSha256: digest(reader), roles: [cohort] }] };
+  let membership: string[] | null = ['55'];
+  const fetchDiscord: typeof fetch = async input => {
+    const url = String(input);
+    if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'test-discord-access' });
+    if (url.endsWith('/users/@me')) return Response.json({ id: '42', username: 'Test Martian' });
+    assert.match(url, /users\/@me\/guilds\/\d+\/member$/);
+    return membership ? Response.json({ roles: membership }) : new Response(null, { status: 404 });
+  };
+  const { app, store, provider } = createApp(config, { filesPath: join(dir, 'files'), cohortRole: cohort, fetchDiscord });
+  server.on('request', app);
+  t.after(async () => { await once(server.close(), 'close'); store.close(); rmSync(dir, { recursive: true }); });
+  async function connect(token: string) {
+    const client = new Client({ name: 'test-files', version: '1.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(config.resource), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    t.after(() => client.close());
+    return client;
+  }
+  const agent = await connect(writer);
+  const viewer = await connect(reader);
+  const memberToken = provider.issueAccess('test', { guildId: '3', subject: '42', username: 'Test', roles: [cohort], membershipAt: Math.floor(Date.now() / 1000) }).access_token;
+  const cohortMember = await connect(memberToken);
+  const markdown = '# Welcome\n\n| Item | Detail |\n|---|---|\n| Water | Bring some |\n\n<script>blocked()</script>\n\n[Bad](javascript:blocked())';
+  const welcome = { name: 'welcome.md', text: markdown };
+  assert.equal((await viewer.callTool({ name: 'files_write', arguments: welcome })).isError, true);
+  assert.equal((await cohortMember.callTool({ name: 'files_write', arguments: welcome })).isError, true);
+  const saved = await agent.callTool({ name: 'files_write', arguments: { ...welcome, discordUserId: '42' } });
+  assert.equal(saved.structuredContent?.webViewLink, origin + '/files/welcome.md');
+  const csv = 'Name,Time\nSynthetic,10:00\n"<img>",11:00\n';
+  const arrivals = { name: 'arrivals.csv', text: csv };
+  assert.ok(!(await agent.callTool({ name: 'files_write', arguments: arrivals })).isError);
+  assert.equal((await cohortMember.callTool({ name: 'files_read', arguments: { name: 'welcome.md' } })).structuredContent?.text, markdown);
+  const listed = await viewer.callTool({ name: 'list_resources', arguments: {} });
+  assert.match(JSON.stringify(listed.structuredContent?.resources), /mars:\/\/files\/arrivals.csv/);
+  const uri = 'mars://files/welcome.md';
+  assert.equal((await viewer.listResources()).resources.find(r => r.uri === uri)?._meta?.['mars.college/webViewLink'], origin + '/files/welcome.md');
+  assert.equal((await viewer.readResource({ uri })).contents[0]?.text, markdown);
+  const visitorToken = provider.issueAccess('test', { guildId: '3', subject: '43', username: 'Other', roles: ['member'], membershipAt: Math.floor(Date.now() / 1000) }).access_token;
+  const visitor = await connect(visitorToken);
+  assert.equal((await visitor.callTool({ name: 'files_read', arguments: { name: 'welcome.md' } })).isError, true);
+  assert.deepEqual((await visitor.listResources()).resources, []);
+  await assert.rejects(visitor.readResource({ uri }), /Resource not found/);
+
+  const browse = (path: string, cookie?: string) => fetch(origin + path, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
+  async function login(returnPath: string) {
+    const start = await browse(`/auth/files?return=${encodeURIComponent(returnPath)}`);
+    assert.equal(start.status, 303);
+    const state = new URL(start.headers.get('location')!).searchParams.get('state');
+    const flowCookie = start.headers.get('set-cookie')!.split(';')[0]!;
+    const callback = `/auth/discord/callback?state=${state}&code=fixture`;
+    assert.equal((await browse(callback)).status, 400);
+    const complete = await browse(callback, flowCookie);
+    assert.equal((await browse(callback, flowCookie)).status, 400);
+    return complete;
+  }
+  const anon = await (await browse('/files/arrivals.csv/raw')).text();
+  assert.match(anon, /Sign in with Discord/);
+  assert.doesNotMatch(anon, /Synthetic/);
+  const authenticated = await login('/files/welcome.md');
+  assert.equal(authenticated.headers.get('location'), '/files/welcome.md');
+  const session = authenticated.headers.get('set-cookie')!;
+  assert.match(session, /Path=\/files; .*HttpOnly; SameSite=Lax/);
+  const cookie = session.split(';')[0]!;
+  const home = await (await browse('/files', cookie)).text();
+  assert.match(home, /welcome\.md/);
+  assert.match(home, /arrivals\.csv/);
+  const view = await browse('/files/welcome.md', cookie);
+  assert.match(view.headers.get('content-security-policy')!, /style-src 'sha256-/);
+  const rendered = await view.text();
+  assert.match(rendered, /<h1>Welcome<\/h1>/);
+  assert.match(rendered, /<table>/);
+  assert.doesNotMatch(rendered, /<script|href="javascript:/i);
+  const table = await (await browse('/files/arrivals.csv', cookie)).text();
+  assert.match(table, /<th scope="col">Name<\/th>/);
+  assert.match(table, /<td>&lt;img&gt;<\/td>/);
+  const raw = await browse('/files/arrivals.csv/raw', cookie);
+  assert.match(raw.headers.get('content-disposition')!, /^attachment; filename="arrivals.csv"/);
+  assert.equal(await raw.text(), csv);
+  assert.equal((await browse('/files/%2E%2E%2Fwelcome.md', cookie)).status, 404);
+  assert.equal((await browse('/auth/me', cookie)).status, 401, 'browser cookie is not an MCP bearer');
+
+  membership = [];
+  const roleless = await login('//not-mars.invalid/external');
+  assert.equal(roleless.headers.get('location'), '/files');
+  const denied = await browse('/files/arrivals.csv/raw', roleless.headers.get('set-cookie')!.split(';')[0]);
+  assert.equal(denied.status, 403);
+  assert.match(await denied.text(), /You need the <strong>field-term<\/strong> role in the Mars Discord/);
+  membership = null;
+  const outside = await login('/files');
+  assert.equal(outside.status, 403);
+  assert.match(await outside.text(), /You need the <strong>field-term<\/strong> role/);
+  config.discordGuildId = '4';
+  assert.match(await (await browse('/files', cookie)).text(), /Sign in with Discord/);
+  await assert.rejects(provider.verifyAccessToken(memberToken), /Invalid or expired/);
+});

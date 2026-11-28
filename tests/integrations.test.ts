@@ -216,7 +216,7 @@ test('puppet tools use authenticated numeric Discord subject and gateway bearer 
     return Response.json({ ok: true });
   };
   const { app, store, provider } = createApp(config, { gatewayUrl: 'http://gateway.invalid', gatewayToken: 'gateway-secret', fetchIntegration: fake });
-  const token = provider.issueAccess('fixture-client', { subject: '123456789', username: 'fixture', roles: ['mars-2027'], membershipAt: Math.floor(Date.now()/1000) }).access_token;
+  const token = provider.issueAccess('fixture-client', { subject: '123456789', guildId: config.discordGuildId, username: 'fixture', roles: ['mars-2027'], membershipAt: Math.floor(Date.now()/1000) }).access_token;
   const server = createServer(app).listen(0, '127.0.0.1'); await new Promise<void>(r => server.once('listening', r));
   t.after(() => { server.close(); store.close(); }); const address = server.address(); assert(address && typeof address !== 'string');
   for (const [name, args] of [['characters_list', {}], ['character_create', { name: 'Fixture', description: 'Synthetic' }], ['character_update', { id: 'char', description: 'Changed' }], ['character_delete', { id: 'char' }], ['character_say', { id: 'char', channelId: '987', content: 'Hello' }], ['character_mentions', { id: 'char', after: '10' }]] as const) {

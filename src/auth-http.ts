@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RequestHandler, Response } from 'express';
 import { AuthStore, hash, now } from './auth-store.js';
 
@@ -36,8 +37,12 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
 }
 
-export function htmlPage(res: Response, title: string, content: string, status = 200, formRedirect?: string): void {
+const FILES_STYLE = `body{color:#242424;background:#fff;font:1rem/1.55 system-ui,sans-serif;margin:0}main{max-width:52rem;margin:3rem auto;padding:0 1.25rem}h1,h2,h3{line-height:1.2}nav{margin-bottom:1.5rem}article{overflow:auto}table{border-collapse:collapse;margin:1rem 0}th,td{padding:.45rem .75rem;border:1px solid #ccc;text-align:left;white-space:pre-wrap}th{background:#f4f4f4}a{color:#23568f}pre{white-space:pre-wrap}`;
+const FILES_STYLE_HASH = createHash('sha256').update(FILES_STYLE).digest('base64');
+
+export function htmlPage(res: Response, title: string, content: string, status = 200, formRedirect?: string, styled = false): void {
   const target = formRedirect ? ` ${new URL(formRedirect).origin}` : '';
-  res.status(status).set('Content-Security-Policy', `default-src 'none'; form-action 'self'${target}; frame-ancestors 'none'; base-uri 'none'`)
-    .type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title></head><body><main><h1>${escapeHtml(title)}</h1>${content}</main></body></html>`);
+  const style = styled ? `; style-src 'sha256-${FILES_STYLE_HASH}'` : '';
+  res.status(status).set('Content-Security-Policy', `default-src 'none'; form-action 'self'${target}; frame-ancestors 'none'; base-uri 'none'${style}`)
+    .type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>${styled ? `<style>${FILES_STYLE}</style>` : ''}</head><body><main><h1>${escapeHtml(title)}</h1>${content}</main></body></html>`);
 }

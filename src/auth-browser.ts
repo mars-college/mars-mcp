@@ -5,6 +5,7 @@ import type { AuthConfig, AuthorizationCode, LoginFlow } from './auth-types.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import { discordConfigured } from './auth-config.js';
 import { authHeaders, authRateLimit, escapeHtml, htmlPage } from './auth-http.js';
+import { filesDenied, filesReturnPath, setFilesSession } from './files-web.js';
 
 const COOKIE = 'mars_auth_browser';
 const FLOW_TTL = 600;
@@ -53,7 +54,7 @@ function deny(res: Response, flow: LoginFlow): void {
   }
 }
 
-export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDiscord: typeof fetch = fetch): express.Router {
+export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDiscord: typeof fetch = fetch, filesRole?: string): express.Router {
   const router = express.Router();
   router.use(authHeaders, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 12 }));
   router.use((req, res, next) => {
@@ -62,6 +63,31 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       return;
     }
     next();
+  });
+
+  function redirectToDiscord(res: Response, state: string): void {
+    const url = new URL('https://discord.com/oauth2/authorize');
+    url.search = new URLSearchParams({ client_id: config.discordClientId,
+      redirect_uri: `${config.issuer}/auth/discord/callback`, response_type: 'code',
+      scope: 'identify guilds.members.read', state, prompt: 'consent' }).toString();
+    res.redirect(303, url.href);
+  }
+
+  if (filesRole) router.get('/files', authRateLimit(store, 'discord', 20), (req, res) => {
+    const browser = cookie(req) || secret();
+    const flowId = secret();
+    const state = secret();
+    const expiresAt = now() + FLOW_TTL;
+    const browserHash = hash(browser);
+    const flow: LoginFlow = { kind: 'files', clientId: 'mars-files', clientName: 'Mars files',
+      scope: 'mars.read', resource: config.resource, expiresAt, status: 'exchanging',
+      browserHash, redirectUri: filesReturnPath(req.query.return) };
+    store.transaction(() => {
+      store.put('flow', flowId, flow, expiresAt);
+      store.put('discord-state', hash(state), { flowId, browserHash }, expiresAt);
+    });
+    setCookie(res, config, browser);
+    redirectToDiscord(res, state);
   });
 
   router.get('/start', authRateLimit(store, 'start', 30), (req, res) => {
@@ -127,11 +153,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       return true;
     });
     if (!claimed) { res.status(400).json({ error: 'invalid_request' }); return; }
-    const url = new URL('https://discord.com/oauth2/authorize');
-    url.search = new URLSearchParams({ client_id: config.discordClientId,
-      redirect_uri: `${config.issuer}/auth/discord/callback`, response_type: 'code',
-      scope: 'identify guilds.members.read', state, prompt: 'consent' }).toString();
-    res.redirect(303, url.href);
+    redirectToDiscord(res, state);
   });
 
   router.get('/discord/callback', authRateLimit(store, 'callback', 30), async (req, res) => {
@@ -146,6 +168,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     });
     if (!claimed) { res.status(400).json({ error: 'invalid_request', error_description: 'Invalid or expired OAuth state' }); return; }
     const { flow, id } = claimed;
+    let notMember = false;
     try {
       if (req.query.error || typeof req.query.code !== 'string' || req.query.code.length > 2048) throw new Error('Denied');
       const exchange = await fetchDiscord(`${API}/oauth2/token`, {
@@ -160,11 +183,13 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       const userResponse = await fetchDiscord(`${API}/users/@me`, { ...options, signal: AbortSignal.timeout(15000) });
       if (!userResponse.ok) throw new Error('Discord user lookup failed');
       const user = User.parse(await userResponse.json());
-      const memberResponse = await fetchDiscord(`${API}/users/@me/guilds/${encodeURIComponent(config.discordGuildId)}/member`, { ...options, signal: AbortSignal.timeout(15000) });
-      if (!memberResponse.ok) throw new Error('Not a member');
+      const guildId = config.discordGuildId;
+      const memberResponse = await fetchDiscord(`${API}/users/@me/guilds/${encodeURIComponent(guildId)}/member`, { ...options, signal: AbortSignal.timeout(15000) });
+      notMember = memberResponse.status === 404 || memberResponse.status === 403;
+      if (!memberResponse.ok) throw new Error('Membership lookup failed');
       const member = Member.parse(await memberResponse.json());
-      if (member.pending) throw new Error('Membership screening pending');
-      flow.principal = { subject: user.id, username: user.username, membershipAt: now(),
+      if (member.pending) { notMember = true; throw new Error('Membership screening pending'); }
+      flow.principal = { subject: user.id, guildId, username: user.username, membershipAt: now(),
         roles: [...new Set(['member', ...member.roles.flatMap(role => Object.hasOwn(config.roleMap, role) ? [config.roleMap[role]!] : [])])].sort() };
       flow.status = 'approval';
     } catch {
@@ -172,6 +197,19 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       flow.status = 'denied';
     }
     if (!store.get<LoginFlow>('flow', id)) { res.status(400).json({ error: 'expired_token' }); return; }
+    if (flow.kind === 'files') {
+      store.delete('flow', id);
+      if (!filesRole) { res.sendStatus(404); return; }
+      if (flow.principal) {
+        setFilesSession(res, store, config, flow.principal);
+        res.redirect(303, filesReturnPath(flow.redirectUri));
+      } else if (notMember) {
+        filesDenied(res, filesRole);
+      } else {
+        htmlPage(res, 'Could not sign in with Discord', '<p><a href="/auth/files">Try again</a></p>', 403, undefined, true);
+      }
+      return;
+    }
     store.put('flow', id, flow, flow.expiresAt);
     if (flow.status === 'denied') { deny(res, flow); return; }
     res.redirect(303, `/auth/approve?flow=${encodeURIComponent(id)}`);
@@ -180,7 +218,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
   router.get('/approve', (req, res) => {
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
     const flow = boundFlow(store, req, id);
-    if (!flow || flow.status !== 'approval' || !flow.principal) { res.status(403).json({ error: 'access_denied' }); return; }
+    if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) { res.status(403).json({ error: 'access_denied' }); return; }
     const who = flow.kind === 'device' ? `Agent code: <strong>${escapeHtml(flow.userCode || '')}</strong>`
       : `Client: <strong>${escapeHtml(flow.clientName)}</strong><br>Return address: ${escapeHtml(flow.redirectUri || '')}`;
     htmlPage(res, 'Approve Mars access', `<p>${who}</p><p>Discord account: ${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</p><p>Community roles: ${flow.principal.roles.map(escapeHtml).join(', ')}</p><p>Permission: read Mars resources allowed by your roles. Session lasts at most ${config.sessionTtl} seconds from the membership check.</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button name="decision" value="approve">Approve</button> <button name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
@@ -193,7 +231,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     }
     const result = store.transaction(() => {
       const flow = boundFlow(store, req, id);
-      if (!flow || flow.status !== 'approval' || !flow.principal) return undefined;
+      if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) return undefined;
       if (req.body.decision === 'deny' || flow.principal.membershipAt + config.sessionTtl <= now()) {
         flow.status = 'denied'; store.put('flow', id, flow, flow.expiresAt); return { flow };
       }

@@ -53,7 +53,7 @@ export function deviceAuthRouter(store: AuthStore, config: AuthConfig, provider:
         return { error: 'slow_down' };
       }
       if (flow.status === 'approved' && flow.principal) {
-        if (flow.principal.membershipAt + config.sessionTtl <= now()) {
+        if (flow.principal.guildId !== config.discordGuildId || flow.principal.membershipAt + config.sessionTtl <= now()) {
           flow.status = 'denied'; store.put('flow', mapping.flowId, flow, flow.expiresAt);
           return { error: 'expired_token' };
         }
