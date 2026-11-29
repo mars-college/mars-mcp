@@ -1,5 +1,6 @@
 import { createApp } from './app.js';
 import { loadAuthConfig, discordConfigured } from './auth-config.js';
+import { DiscordArchive, discordArchiveEnvironment } from './discord-archive.js';
 
 const host = process.env.BIND_HOST?.trim() || '127.0.0.1';
 const portValue = process.env.PORT?.trim() || '4400';
@@ -8,20 +9,26 @@ if (!/^[1-9]\d*$/.test(portValue) || Number(portValue) > 65535) {
 }
 const port = Number(portValue);
 const config = loadAuthConfig(process.env.PUBLIC_URL?.trim() || `http://localhost:${port}`);
+const archiveOptions = discordArchiveEnvironment(config.discordGuildId);
+const discordArchive = archiveOptions ? new DiscordArchive(archiveOptions) : undefined;
 const { app, store } = createApp(config, {
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
+  calendarEnv: process.env,
+  discordArchive,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
 });
 if (!discordConfigured(config)) console.warn('[mars-mcp] Discord authentication is not configured; new logins are disabled');
 const server = app.listen(port, host, () => {
+  discordArchive?.start();
   console.log(`[mars-mcp] listening on http://${host}:${port}`);
   console.log(`[mars-mcp] issuer ${config.issuer}`);
 });
-server.on('error', () => {
+server.on('error', async () => {
   console.error('[mars-mcp] listen failed');
+  await discordArchive?.close();
   store.close();
   process.exit(1);
 });
@@ -31,7 +38,11 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[mars-mcp] ${signal} received, shutting down`);
-    server.close(() => { store.close(); process.exit(0); });
+    server.close(async () => {
+      await discordArchive?.close();
+      store.close();
+      process.exit(0);
+    });
     setTimeout(() => process.exit(0), 5_000).unref();
   });
 }

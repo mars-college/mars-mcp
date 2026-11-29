@@ -47,7 +47,7 @@ hex digest in this configuration. The bearer authenticates to `/mcp` as
 and restart to revoke it. It grants no Discord user identity and cannot call the
 puppetmaster tools. Never use a Discord OAuth token as a permanent service token.
 
-All integration tools require the `mars-2027` community role. Set `CUELIGHT_URL`
+The Cuelight and puppetmaster tools require the `mars-2027` community role. Set `CUELIGHT_URL`
 to the control origin and `CUELIGHT_TOKEN` to a supported operator token scoped
 to `node_read,assignment_read,assignment_write,media_read,media_write`.
 `cuelight_nodes` lists human-readable node names, including newly paired
@@ -175,7 +175,7 @@ Use only content and `allowRoles` policies the organizers have approved. Authent
 }
 ```
 
-Use the file ID from the Drive URL. Use `kind: "sheet"` for a Google Sheet, `"doc"` for a Google Doc, or `"file"` for metadata only. Set exactly one source per entry: `google` or `file`.
+Use the file ID from the Drive URL. Use `kind: "sheet"` for a Google Sheet, `"doc"` for a Google Doc, or `"file"` for metadata only. Each catalog entry has exactly one source: local file, Drive item, or calendar.
 
 Both discovery methods show authorized catalog names, descriptions, and links without contacting Google. `list_resources` returns items like:
 
@@ -192,6 +192,43 @@ Both discovery methods show authorized catalog names, descriptions, and links wi
 Native `resources/list` puts the link in `_meta["google.com/webViewLink"]`. The link opens the original in Google Drive and does not grant access.
 
 Reads use the Google Drive API at request time: Sheets export the first tab as CSV, Docs export plain text, and other files return JSON metadata without downloading content. Text exports are capped at 64 KiB including a note when truncated; a truncated CSV preview may end mid-row. Successful reads are cached for 60 seconds; each Google request times out after five seconds. For embedders, pass `googleServiceAccountJson` to `createApp` alongside the catalog paths.
+
+## Add a Google Calendar
+
+In Google Calendar settings, copy the calendar's **Secret address in iCal format** into a private environment variable such as `MARS_CALENDAR_ICS_URL`. This URL grants read access to the feed. Keep it out of Git, chat, and the resource catalog. No Google Cloud project is needed.
+
+Add a calendar entry to the private catalog's `resources` array:
+
+```json
+{
+  "uri": "mars://example/schedule",
+  "name": "Example schedule",
+  "description": "Community events",
+  "kind": "calendar",
+  "icsUrlEnv": "MARS_CALENDAR_ICS_URL",
+  "allowRoles": ["member"]
+}
+```
+
+`calendar_today` lists today's events. `calendar_events {from,to}` accepts `YYYY-MM-DD` Pacific dates or ISO timestamps with offsets, up to one year apart. It returns events that overlap the range, including the start boundary but not the end. Each tool returns `calendars`, grouped by resource URI and name, with up to 500 occurrences per calendar and a `truncated` flag. Timed events have Pacific UTC offsets; all-day events return dates and an exclusive end date. Reading the resource URI returns today's events for that calendar, not the raw ICS feed.
+
+Discovery and both tools respect each entry's `allowRoles`. Successful feeds are cached for 60 seconds. Missing or invalid feed URL configuration fails startup. Embedders supply the named environment values via `createApp(config, { calendarEnv, … })`.
+
+## Archive and search Discord
+
+Set `MARS_DISCORD_ARCHIVE_PATH` to enable the indexer, using a dedicated mode-`0700` directory on a private persistent volume. Run one MCP process per archive and use a separate database for each guild. Use `DISCORD_BOT_TOKEN` for a bot installed in the `DISCORD_GUILD_ID` server. The bot needs **View Channel** and **Read Message History** in each indexed channel, plus **Message Content Intent** enabled in the Discord Developer Portal so Discord returns message text. It does not need Administrator, Manage Messages, or a second gateway connection.
+
+| Optional setting | Effect |
+|---|---|
+| `MARS_DISCORD_PUBLIC_CHANNELS` | JSON array of channel ID strings that service principals may search. Defaults to `[]`. |
+| `MARS_DISCORD_EXCLUDED_CHANNELS` | JSON array of channel ID strings to omit from the archive and search, even if also marked public. Defaults to `[]`. |
+| `MARS_DISCORD_POLL_SECONDS` | Delay between polls, from 15 to 3600 seconds. Defaults to 60. |
+
+The indexer backfills guild text and announcement channels the bot can read, then polls newest-first. Discord REST has no edit/delete feed, so each poll walks older pages too and updates or removes messages when it reaches them. Initial backfills and large archives can take longer than the polling interval. Threads, forum posts, voice channels, and DMs are not indexed.
+
+`discord_search {query, channel?, since?, limit?}` returns ranked matches with the original message link, author, timestamp, content, and links. Use words or double-quoted phrases; all terms must match. `channel` is an exact name or ID, `since` is an ISO timestamp with an offset, and `limit` defaults to 10 (maximum 50).
+
+For Discord members, search checks current guild membership, roles, and channel overwrites for both **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Service principals are limited to the explicitly public channels; marking a channel public makes its indexed history readable by every configured service principal. The bot token and the SQLite database are private operator data.
 
 ## Permissionless public contributions
 

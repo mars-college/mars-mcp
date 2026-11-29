@@ -14,6 +14,7 @@ import { loadMarsResources, registerMarsResources, type MarsResourceOptions } fr
 import { registerIntegrationTools, integrationEnvironment, type IntegrationOptions } from './integrations.js';
 import { SharedFiles, registerFileTools } from './shared-files.js';
 import { filesRouter } from './files-web.js';
+import { DiscordArchive, registerDiscordSearch } from './discord-archive.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -21,6 +22,7 @@ const SCOPES = ['mars.read'];
 
 export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & {
   fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
+  discordArchive?: DiscordArchive;
 } = {}) {
   const catalog = loadMarsResources(options);
   const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
@@ -92,6 +94,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     registerMarsResources(server, req.auth!, catalog, files);
     if (files) registerFileTools(server, req.auth!, files);
     registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options });
+    if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
     transport.onerror = () => console.error(`[${SERVICE}] MCP transport error`);
