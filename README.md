@@ -228,7 +228,9 @@ The indexer backfills guild text and announcement channels the bot can read, the
 
 `discord_search {query, channel?, since?, limit?}` returns ranked matches with the original message link, author, timestamp, content, and links. Use words or double-quoted phrases; all terms must match. `channel` is an exact name or ID, `since` is an ISO timestamp with an offset, and `limit` defaults to 10 (maximum 50).
 
-For Discord members, search checks current guild membership, roles, and channel overwrites for both **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Service principals are limited to the explicitly public channels; marking a channel public makes its indexed history readable by every configured service principal. The bot token and the SQLite database are private operator data.
+`discord_recent {channels,since,before,limit?}` lists newest messages without requiring a text match. Specify 1–20 channel ID strings, an inclusive `since` and exclusive `before` as ISO timestamps with offsets. `limit` defaults to 50 (maximum 100); `truncated` means more visible messages matched the window.
+
+For Discord members, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Service principals are limited to the explicitly public channels; marking a channel public makes its indexed history readable by every configured service principal. The bot token and SQLite database are private operator data.
 
 ## Permissionless public contributions
 

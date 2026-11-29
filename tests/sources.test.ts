@@ -231,6 +231,16 @@ test('Discord REST backfill, poll and ranked MCP search reconcile edits and dele
   assert.equal(memberRequests, 1);
   const serviceHits = await search(service, {});
   assert(serviceHits.length && serviceHits.every(hit => hit.channelId === PUBLIC));
+  const recent = (client: Client, args: Record<string, unknown> = {}) => client.callTool({ name: 'discord_recent',
+    arguments: { channels: channelList.map(item => item.id), since: timestamp, before: '2025-03-04T00:00:00Z', ...args } });
+  const publicRecent = (await recent(service, { limit: 2 })).structuredContent!;
+  assert.equal(publicRecent.truncated, true);
+  assert.deepEqual((publicRecent.messages as typeof ranked).map(hit => [hit.id, hit.channelId]), [['1301', PUBLIC], ['1300', PUBLIC]]);
+  const memberRecent = (await recent(member, { channels: [HIDDEN, EXCLUDED, ROLE_ONLY, BOT_DENIED, MEMBER_DENIED] })).structuredContent!;
+  assert.deepEqual((memberRecent.messages as typeof ranked).map(hit => hit.channelId), [ROLE_ONLY]);
+  assert.deepEqual((await recent(service, { channels: [HIDDEN, EXCLUDED, ROLE_ONLY] })).structuredContent, { messages: [], truncated: false });
+  assert.equal((await recent(service, { before: timestamp })).isError, true);
+  assert.equal((await recent(service, { limit: 101 })).isError, true);
   assert.equal((await archive.search(OWNER, { query: 'comet', channel: HIDDEN, limit: 10 })).length, 1);
   assert.equal((await archive.search(ADMIN, { query: 'comet', channel: HIDDEN, limit: 10 })).length, 1);
   assert.deepEqual(await archive.search(OUTSIDER, { query: 'comet', limit: 10 }), []);
@@ -243,6 +253,11 @@ test('Discord REST backfill, poll and ranked MCP search reconcile edits and dele
   assert.deepEqual(await search(member, { query: 'deleted' }), []);
   assert.equal((await search(member, { query: '"updated orbit"' }))[0]?.id, '1000');
   assert.equal((await search(member, { since: '2025-03-04T00:00:00Z' }))[0]?.id, '1400');
+  const window = (await recent(service, { channels: [PUBLIC], limit: 100 })).structuredContent!;
+  assert((window.messages as typeof ranked).some(item => item.content.startsWith('archive backlog')));
+  assert(!(window.messages as typeof ranked).some(item => item.id === '1400'));
+  const nextWindow = await recent(service, { channels: [PUBLIC], since: '2025-03-04T00:00:00Z', before: '2025-03-05T00:00:00Z' });
+  assert.deepEqual((nextWindow.structuredContent!.messages as typeof ranked).map(hit => hit.id), ['1400']);
   memberRoles = [];
   clock += 15_001;
   const revoked = await search(member, {});
