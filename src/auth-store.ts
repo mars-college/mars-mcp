@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, openSync, closeSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { AgentStore } from './agent-store.js';
 
 export const now = (): number => Math.floor(Date.now() / 1000);
 export const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -10,6 +11,7 @@ export const secret = (): string => randomBytes(32).toString('base64url');
 /** Local, private state. Callers must hash credential keys before storing them. */
 export class AuthStore {
   private readonly db: DatabaseSync;
+  readonly agents: AgentStore;
 
   constructor(path: string) {
     if (path !== ':memory:') {
@@ -34,6 +36,7 @@ export class AuthStore {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;');
     this.db.exec('CREATE TABLE IF NOT EXISTS auth_state (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (kind, key)); CREATE INDEX IF NOT EXISTS auth_expiry ON auth_state(expires_at)');
+    this.agents = new AgentStore(this.db);
     this.cleanup();
   }
 

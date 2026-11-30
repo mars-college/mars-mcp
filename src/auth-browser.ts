@@ -5,13 +5,13 @@ import type { AuthConfig, AuthorizationCode, LoginFlow } from './auth-types.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import { discordConfigured } from './auth-config.js';
 import { authHeaders, authRateLimit, escapeHtml, htmlPage } from './auth-http.js';
-import { filesDenied, filesReturnPath, setFilesSession } from './files-web.js';
+import { filesDenied, filesReturnPath } from './files-web.js';
+import { setWebSession } from './auth-web-session.js';
+import { communityRoles, DISCORD_API, DiscordMember } from './discord-membership.js';
 
 const COOKIE = 'mars_auth_browser';
 const FLOW_TTL = 600;
-const API = 'https://discord.com/api/v10';
 const User = z.object({ id: z.string().regex(/^\d+$/), username: z.string().max(100) });
-const Member = z.object({ roles: z.array(z.string().regex(/^\d+$/)), pending: z.boolean().optional() });
 
 function cookie(req: Request): string {
   const value = req.headers.cookie?.split(';').map(part => part.trim())
@@ -73,22 +73,26 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     res.redirect(303, url.href);
   }
 
-  if (filesRole) router.get('/files', authRateLimit(store, 'discord', 20), (req, res) => {
+  function startWebSignIn(req: Request, res: Response, kind: 'files' | 'agents'): void {
     const browser = cookie(req) || secret();
     const flowId = secret();
     const state = secret();
     const expiresAt = now() + FLOW_TTL;
     const browserHash = hash(browser);
-    const flow: LoginFlow = { kind: 'files', clientId: 'mars-files', clientName: 'Mars files',
+    const flow: LoginFlow = { kind, clientId: `mars-${kind}`, clientName: `Mars ${kind}`,
       scope: 'mars.read', resource: config.resource, expiresAt, status: 'exchanging',
-      browserHash, redirectUri: filesReturnPath(req.query.return) };
+      browserHash, redirectUri: kind === 'files' ? filesReturnPath(req.query.return) : '/agents' };
     store.transaction(() => {
       store.put('flow', flowId, flow, expiresAt);
       store.put('discord-state', hash(state), { flowId, browserHash }, expiresAt);
     });
     setCookie(res, config, browser);
     redirectToDiscord(res, state);
-  });
+  }
+
+  const webSignInRate = authRateLimit(store, 'discord', 20);
+  if (filesRole) router.get('/files', webSignInRate, (req, res) => startWebSignIn(req, res, 'files'));
+  router.get('/agents', webSignInRate, (req, res) => startWebSignIn(req, res, 'agents'));
 
   router.get('/start', authRateLimit(store, 'start', 30), (req, res) => {
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
@@ -171,7 +175,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     let notMember = false;
     try {
       if (req.query.error || typeof req.query.code !== 'string' || req.query.code.length > 2048) throw new Error('Denied');
-      const exchange = await fetchDiscord(`${API}/oauth2/token`, {
+      const exchange = await fetchDiscord(`${DISCORD_API}/oauth2/token`, {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ client_id: config.discordClientId, client_secret: config.discordClientSecret,
@@ -180,33 +184,34 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       if (!exchange.ok) throw new Error('Discord exchange failed');
       const credentials = z.object({ access_token: z.string().min(1).max(4096) }).parse(await exchange.json());
       const options = { headers: { Authorization: `Bearer ${credentials.access_token}` }, redirect: 'error' as const };
-      const userResponse = await fetchDiscord(`${API}/users/@me`, { ...options, signal: AbortSignal.timeout(15000) });
+      const userResponse = await fetchDiscord(`${DISCORD_API}/users/@me`, { ...options, signal: AbortSignal.timeout(15000) });
       if (!userResponse.ok) throw new Error('Discord user lookup failed');
       const user = User.parse(await userResponse.json());
       const guildId = config.discordGuildId;
-      const memberResponse = await fetchDiscord(`${API}/users/@me/guilds/${encodeURIComponent(guildId)}/member`, { ...options, signal: AbortSignal.timeout(15000) });
+      const memberResponse = await fetchDiscord(`${DISCORD_API}/users/@me/guilds/${encodeURIComponent(guildId)}/member`, { ...options, signal: AbortSignal.timeout(15000) });
       notMember = memberResponse.status === 404 || memberResponse.status === 403;
       if (!memberResponse.ok) throw new Error('Membership lookup failed');
-      const member = Member.parse(await memberResponse.json());
+      const member = DiscordMember.parse(await memberResponse.json());
       if (member.pending) { notMember = true; throw new Error('Membership screening pending'); }
       flow.principal = { subject: user.id, guildId, username: user.username, membershipAt: now(),
-        roles: [...new Set(['member', ...member.roles.flatMap(role => Object.hasOwn(config.roleMap, role) ? [config.roleMap[role]!] : [])])].sort() };
+        roles: communityRoles(config.roleMap, member.roles) };
       flow.status = 'approval';
     } catch {
       // Never reflect upstream bodies, credentials, or OAuth codes to logs/clients.
       flow.status = 'denied';
     }
     if (!store.get<LoginFlow>('flow', id)) { res.status(400).json({ error: 'expired_token' }); return; }
-    if (flow.kind === 'files') {
+    if (flow.kind === 'files' || flow.kind === 'agents') {
       store.delete('flow', id);
-      if (!filesRole) { res.sendStatus(404); return; }
+      if (flow.kind === 'files' && !filesRole) { res.sendStatus(404); return; }
       if (flow.principal) {
-        setFilesSession(res, store, config, flow.principal);
-        res.redirect(303, filesReturnPath(flow.redirectUri));
-      } else if (notMember) {
+        setWebSession(res, store, config, flow.kind, flow.principal);
+        res.redirect(303, flow.kind === 'files' ? filesReturnPath(flow.redirectUri) : '/agents');
+      } else if (notMember && flow.kind === 'files' && filesRole) {
         filesDenied(res, filesRole);
       } else {
-        htmlPage(res, 'Could not sign in with Discord', '<p><a href="/auth/files">Try again</a></p>', 403, undefined, true);
+        const message = notMember ? '<p>Join the Discord server and complete membership screening to continue.</p>' : '';
+        htmlPage(res, 'Could not sign in with Discord', `${message}<p><a href="/auth/${flow.kind}">Try again</a></p>`, 403, undefined, true);
       }
       return;
     }

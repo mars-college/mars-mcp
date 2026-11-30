@@ -7,6 +7,7 @@ export interface AuthConfig {
   discordClientId: string;
   discordClientSecret: string;
   discordGuildId: string;
+  discordBotToken?: string;
   roleMap: Record<string, string>;
   sessionTtl: number;
   servicePrincipals?: { name: string; tokenSha256: string; roles: string[] }[];
@@ -21,7 +22,7 @@ export interface Principal {
 }
 
 export interface LoginFlow {
-  kind: 'oauth' | 'device' | 'files';
+  kind: 'oauth' | 'device' | 'files' | 'agents';
   clientId: string;
   clientName: string;
   resource: string;

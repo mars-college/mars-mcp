@@ -8,6 +8,7 @@ import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, Inv
 import { redirectUriMatches } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, AuthorizationCode, LoginFlow, Principal, StoredAccess } from './auth-types.js';
+import { AgentAuth } from './agent-auth.js';
 
 const DEVICE_CLIENT = 'mars-agent-helper';
 const SCOPE = 'mars.read';
@@ -25,7 +26,7 @@ export function validRedirect(value: string): boolean {
 export class MarsAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
 
-  constructor(private readonly store: AuthStore, private readonly config: AuthConfig) {
+  constructor(private readonly store: AuthStore, private readonly config: AuthConfig, private readonly agents = new AgentAuth(store, config)) {
     this.clientsStore = {
       getClient: (id) => id === DEVICE_CLIENT ? undefined : store.get<OAuthClientInformationFull>('client', id),
       registerClient: (input) => {
@@ -119,13 +120,18 @@ export class MarsAuthProvider implements OAuthServerProvider {
     return { access_token: token, token_type: 'Bearer', expires_in: expiresAt - time, scope: SCOPE };
   }
 
-  async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const service = this.config.servicePrincipals?.find(value => value.tokenSha256 === hash(token));
+  async verifyAccessToken(token: string, allowAgents = true): Promise<AuthInfo> {
+    const digest = hash(token);
+    const service = this.config.servicePrincipals?.find(value => value.tokenSha256 === digest);
     // SDK bearer middleware requires a numeric expiry; configured services never time out.
     if (service) return { token, clientId: `service:${service.name}`, scopes: [SCOPE], expiresAt: Number.MAX_SAFE_INTEGER,
       resource: new URL(this.config.resource),
       extra: { subject: `service:${service.name}`, roles: [...service.roles] } };
-    const entry = this.store.get<StoredAccess>('access', hash(token));
+    if (allowAgents) {
+      const agent = this.agents.verify(token, digest);
+      if (agent) return agent;
+    }
+    const entry = this.store.get<StoredAccess>('access', digest);
     if (!entry || entry.principal.guildId !== this.config.discordGuildId ||
         entry.resource !== this.config.resource || entry.expiresAt <= now()) throw new InvalidTokenError('Invalid or expired access token');
     return { token, clientId: entry.clientId, scopes: entry.scopes, expiresAt: entry.expiresAt,

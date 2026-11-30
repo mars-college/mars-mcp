@@ -2,7 +2,7 @@
 
 An authenticated MCP resource server for members' own agents. Express + TypeScript, official MCP SDK, stateless Streamable HTTP at `/mcp`.
 
-**Current scope:** Discord-backed authorization, hashed service principals, versioned cohort files, an operator catalog, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. No private resource inventory is included.
+**Current scope:** Discord-backed authorization, member and service agent registration, versioned cohort files, an operator catalog, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. No private resource inventory is included.
 
 ## Local setup
 
@@ -26,7 +26,7 @@ In the [Discord Developer Portal](https://discord.com/developers/applications), 
 - Local: `http://localhost:4400/auth/discord/callback`
 - Hosted: `https://mcp.mars.college/auth/discord/callback`
 
-Configure `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, and `DISCORD_GUILD_ID`. Login requests `identify guilds.members.read`, retrieves the user's identity and target-guild membership, and rejects non-members and memberships still pending Discord screening. No bot token is required. Credentials are only sent server-to-server to Discord.
+Configure `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, and `DISCORD_GUILD_ID`. Login requests `identify guilds.members.read`, retrieves the user's identity and target-guild membership, and rejects non-members and memberships still pending Discord screening. Browser sign-in alone does not require a bot token. Credentials are only sent server-to-server to Discord.
 
 Find the client ID/secret under the application's OAuth2 settings. To copy the guild and role IDs, enable Discord **User Settings → Advanced → Developer Mode**; right-click the server for **Copy Server ID**, and use **Server Settings → Roles** to copy the chosen role's ID. Create/assign a temporary test role if desired. Store the secret in your private env file, not chat or Git. The application does not need a bot installation or Administrator permission; creating/assigning a server role may require a role manager.
 
@@ -39,6 +39,9 @@ DISCORD_ROLE_MAP={"123456789012345678":"demo-reader","234567890123456789":"organ
 Every accepted guild member gets `member`. Other roles are explicitly mapped; Discord display names are not used. Roles are exposed as `req.auth.extra.roles`, alongside `subject`, `username`, and `membershipAt`, and through `GET /auth/me`. They are not OAuth scopes: the only supported scope is `mars.read`.
 
 ### Service principals and integrations
+
+Prefer [registered service agents](#register-an-agent) for new hosted integrations.
+Legacy env principals remain supported:
 
 `MARS_SERVICE_PRINCIPALS` is a JSON array of `{name, tokenSha256, roles}`. Generate
 a cryptographically random bearer outside the checkout and store only its SHA-256
@@ -230,7 +233,7 @@ The indexer backfills guild text and announcement channels the bot can read, the
 
 `discord_recent {channels,since,before,limit?}` lists newest messages without requiring a text match. Specify 1–20 channel ID strings, an inclusive `since` and exclusive `before` as ISO timestamps with offsets. `limit` defaults to 50 (maximum 100); `truncated` means more visible messages matched the window.
 
-For Discord members, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Service principals are limited to the explicitly public channels; marking a channel public makes its indexed history readable by every configured service principal. The bot token and SQLite database are private operator data.
+For Discord members and their registered agents, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals are limited to the explicitly public channels. The bot token and SQLite database are private operator data.
 
 ## Permissionless public contributions
 
@@ -283,13 +286,67 @@ python3 skills/mars-mcp/scripts/mars.py logout
 
 The helper's JSON API is `POST /auth/device`, `POST /auth/token` (poll with `device_code`), `GET /auth/me`, and `POST /auth/revoke`. `/auth/verify` is the browser code-entry page. This is a dedicated device-style helper flow, **not advertised as an RFC 8628 grant at `/token`**. Device requests expire after ten minutes, enforce poll backoff, and deliver a credential only once after browser-bound approval.
 
+## Register an agent
+
+Open `/agents` and sign in with Discord. The page shows your Mars roles and agent registrations, with creation, last use and revocation times. Choose **Key pair**, give the displayed one-time enrollment code to your agent, and enroll within ten minutes. A revoked registration stops working immediately, including any bearer it already minted.
+
+Member agents inherit their owner's current community roles, including `member`. For member agents, set `DISCORD_BOT_TOKEN` to a bot installed in `DISCORD_GUILD_ID`; it is used to look up individual members via Discord REST. No privileged intent is needed for that lookup. The server never persists the owner's Discord OAuth credentials. Follow the host's existing login and role-map configuration.
+
+An `organizer` can register or revoke a **service agent** with explicitly assigned roles. Service agents keep exactly those roles and do not need their registrant to stay in the guild. Give hosted services only the roles they need. These credentials do not impersonate the Discord user for user-only tools. Dedicated legacy integrations such as the shared-files writer still require their configured service principal.
+
+If the agent cannot sign, choose **Personal access token**. It works directly as `Authorization: Bearer <token>` at `/mcp`, is shown once, expires after one hour, and can be revoked from `/agents`. A member PAT checks the owner's current roles when used. Do not use a PAT for unattended long-term operation.
+
+### Keypair client
+
+The included Python 3.11+ helper uses only standard-library Python modules and the system OpenSSL 3 CLI for Ed25519. Keep the private key in a private directory; it is created with mode 0600. Use the same origin as the server's `PUBLIC_URL`.
+
+```sh
+export MARS_MCP_URL=http://localhost:4400
+umask 077
+mkdir -p "$HOME/.config/mars-agent"
+key="$HOME/.config/mars-agent/finch.pem"
+helper=skills/mars-mcp/scripts/mars-agent.py
+
+python3 "$helper" keygen --key "$key"
+# Create the keypair registration named finch at /agents.
+python3 "$helper" enroll --key "$key" --name finch
+# Paste the enrollment code at the masked prompt; save agentId from the JSON output.
+MARS_AGENT_TOKEN="$(python3 "$helper" token --key "$key" --agent-id "$AGENT_ID")"
+# Pass MARS_AGENT_TOKEN privately to your MCP client as its bearer for /mcp.
+```
+
+The helper accepts the enrollment code on stdin for automation. Do not pass secrets as command-line arguments, write them to logs, or commit them. The helper refuses redirects. Mint a fresh bearer near expiry; an expired enrollment code, lost key, or revoked registration requires a new registration.
+
+### Agent signing API
+
+| Endpoint | Body | Response |
+|---|---|---|
+| `GET /agents` | — | Discord sign-in and management page |
+| `POST /agents/register` | Browser form with session and CSRF token | `201`, shows the enrollment code or PAT once |
+| `POST /agents/revoke` | Browser form with session, CSRF token and `agentId` | `303` back to `/agents` |
+| `POST /agents/enroll` | JSON `{code, publicKey, name, timestamp, signature}` | `201 {agentId, subject}` |
+| `POST /agents/token` | JSON `{agentId, audience: "mcp", timestamp, signature}` | `200 {access_token, token_type, expires_in, scope, subject, ownerId, roles}` |
+
+Sign these statements with Ed25519, exactly as UTF-8 without a trailing newline:
+
+```text
+mars-agent-enroll|v1|<issuer>|<code>|<publicKey>|<name>|<timestamp>
+mars-agent-token|v1|<issuer>|<agentId>|mcp|<timestamp>
+```
+
+`issuer` is the configured origin (`PUBLIC_URL`, without a trailing slash).
+`timestamp` is UTC in `YYYY-MM-DDTHH:mm:ss.sssZ` form; the server accepts ±5 minutes.
+Use canonical unpadded base64url for the 32-byte raw public key, 64-byte signature, enrollment code and agent ID. `name` must match the browser registration and contain 1–80 ASCII letters, digits, underscores or hyphens.
+
+Enrollment codes are single-use. A successful mint proof cannot be reused: sign a new timestamp for each mint. Both endpoints are rate-limited. A signed bearer is opaque, identifies `agent:<name>@<owner Discord id>`, is bound to this `/mcp`, and carries the assigned roles for up to five minutes. Member roles are fetched at mint time with a cache of at most 15 seconds; owners who leave or are still pending do not get new member bearers. Already-issued signed bearers keep their role snapshot until expiry unless the registration is revoked first. For PATs the same membership cache applies at use time.
+
 ## Credential lifetime and storage
 
-- Opaque Mars access tokens expire at most `AUTH_SESSION_TTL` seconds after the live Discord membership check (default 900, range 60–900). Consent delay cannot extend that deadline.
-- Membership/role changes take effect on the next login and no later than the current session's expiry. There is no live Discord lookup on every tool call, nor immediate push revocation from Discord.
+- Opaque Mars **user** access tokens expire at most `AUTH_SESSION_TTL` seconds after the live Discord membership check (default 900, range 60–900). Consent delay cannot extend that deadline.
+- User session roles change on the next login and no later than the current session's expiry. Discord does not push revocations to this service.
 - `/revoke` or helper `logout` immediately revokes that Mars credential. Other independently authorized sessions are unaffected. If the server cannot be reached, deleting local credentials alone does not revoke them remotely.
-- Discord access/refresh tokens are never persisted or returned to clients. Mars bearer tokens, authorization codes, device secrets, browser secrets, and upstream OAuth state are stored by hash, not raw credential value.
-- A private SQLite database persists client registrations, pending authorizations, hashed sessions, and rate counters across restarts. Expired state is cleaned on startup/writes. Losing it invalidates all registrations and sessions.
+- Discord access/refresh tokens are never persisted or returned to clients. Mars bearer tokens, enrollment and authorization codes, device secrets, browser secrets, and upstream OAuth state are stored by hash, not raw credential value.
+- A private SQLite database persists client registrations, pending authorizations, hashed sessions, agent public keys and registration audit fields, and rate counters across restarts. Expired short-lived state is cleaned on startup/writes; audit entries are retained. Losing this database invalidates all registrations and sessions.
 - The native default is `~/.local/state/mars-mcp/auth.sqlite` (respects `XDG_STATE_HOME`). `AUTH_DATABASE_PATH` can override it. Use a dedicated 0700 parent directory; the database is 0600.
 - Authorization responses are non-cacheable. Browser flows use HttpOnly/SameSite cookies, CSRF validation, single-use state, explicit consent, and restrictive CSP. Never enable query-string access logging for `/auth/discord/callback`: Discord returns a short-lived code in that URL. Do not log Authorization headers or request bodies.
 

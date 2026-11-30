@@ -15,6 +15,8 @@ import { registerIntegrationTools, integrationEnvironment, type IntegrationOptio
 import { SharedFiles, registerFileTools } from './shared-files.js';
 import { filesRouter } from './files-web.js';
 import { DiscordArchive, registerDiscordSearch } from './discord-archive.js';
+import { AgentAuth, agentProtocolRouter } from './agent-auth.js';
+import { agentsWebRouter } from './agents-web.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -30,7 +32,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     throw new Error('The mars://files/ resource namespace is reserved for shared files');
   }
   const store = new AuthStore(config.databasePath);
-  const provider = new MarsAuthProvider(store, config);
+  const agents = new AgentAuth(store, config, options.fetchDiscord);
+  const provider = new MarsAuthProvider(store, config, agents);
   const app = express();
   app.disable('x-powered-by');
   app.use(authHeaders);
@@ -72,6 +75,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   app.use('/auth', deviceAuthRouter(store, config, provider));
   app.use('/auth', browserAuthRouter(store, config, options.fetchDiscord, files?.role));
   if (files) app.use('/files', filesRouter(store, config, files));
+  app.use('/agents', agentProtocolRouter(store, agents), agentsWebRouter(store, config, agents));
 
   // Browser MCP clients use explicit bearer credentials, never ambient cookies.
   app.use('/mcp', (req, res, next) => {
@@ -124,7 +128,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     const raw = error && typeof error === 'object' && 'status' in error ? error.status : undefined;
     const status = typeof raw === 'number' && raw >= 400 && raw < 500 ? raw : 500;
     if (status === 500) console.error(`[${SERVICE}] internal request error`);
-    if (req.path.startsWith('/auth') || ['/token', '/register', '/revoke', '/authorize'].includes(req.path)) {
+    if (req.path.startsWith('/auth') || ['/token', '/register', '/revoke', '/authorize', '/agents/enroll', '/agents/token'].includes(req.path)) {
       res.status(status).json({ error: status === 500 ? 'server_error' : 'invalid_request' }); return;
     }
     const parseError = error && typeof error === 'object' && 'type' in error && error.type === 'entity.parse.failed';

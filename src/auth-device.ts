@@ -69,7 +69,7 @@ export function deviceAuthRouter(store: AuthStore, config: AuthConfig, provider:
     res.status('error' in result ? 400 : 200).json(result);
   });
 
-  const bearer = requireBearerAuth({ verifier: provider, requiredScopes: ['mars.read'],
+  const bearer = requireBearerAuth({ verifier: { verifyAccessToken: token => provider.verifyAccessToken(token, false) }, requiredScopes: ['mars.read'],
     resourceMetadataUrl: `${config.issuer}/.well-known/oauth-protected-resource/mcp` });
   router.get('/me', bearer, (req, res) => {
     res.json({ subject: req.auth!.extra?.subject, username: req.auth!.extra?.username,

@@ -39,6 +39,7 @@ export function loadAuthConfig(publicUrl: string): AuthConfig {
     discordClientId: process.env.DISCORD_CLIENT_ID || '',
     discordClientSecret: process.env.DISCORD_CLIENT_SECRET || '',
     discordGuildId: process.env.DISCORD_GUILD_ID || '',
+    discordBotToken: process.env.DISCORD_BOT_TOKEN?.trim() || undefined,
     roleMap: roleMap as Record<string, string>,
     servicePrincipals: ServicePrincipals.parse(JSON.parse(process.env.MARS_SERVICE_PRINCIPALS || '[]')),
     sessionTtl: ttl,

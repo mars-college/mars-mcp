@@ -1,23 +1,13 @@
 import express, { type Request, type Response } from 'express';
 import MarkdownIt from 'markdown-it';
-import type { AuthConfig, Principal } from './auth-types.js';
-import { AuthStore, hash, secret } from './auth-store.js';
+import type { AuthConfig } from './auth-types.js';
+import type { AuthStore } from './auth-store.js';
+import { getWebSession } from './auth-web-session.js';
 import { discordConfigured } from './auth-config.js';
 import { escapeHtml, htmlPage } from './auth-http.js';
 import { parseSharedCsv, validFileName, type SharedFiles } from './shared-files.js';
 
-const COOKIE = 'mars_files';
 const markdown = new MarkdownIt({ html: false }).disable('image');
-
-function cookieOptions(config: AuthConfig) {
-  return { httpOnly: true, secure: config.issuer.startsWith('https:'), sameSite: 'lax' as const, path: '/files' };
-}
-
-export function setFilesSession(res: Response, store: AuthStore, config: AuthConfig, principal: Principal): void {
-  const token = secret();
-  store.put('files-session', hash(token), principal, principal.membershipAt + config.sessionTtl);
-  res.cookie(COOKIE, token, { ...cookieOptions(config), maxAge: config.sessionTtl * 1000 });
-}
 
 export function filesReturnPath(value: unknown): string {
   if (typeof value !== 'string') return '/files';
@@ -43,16 +33,13 @@ export function filesRouter(store: AuthStore, config: AuthConfig, files: SharedF
       htmlPage(res, 'Mars files', '<p>Discord sign-in is not available yet.</p>', 503);
       return;
     }
-    const prefix = `${COOKIE}=`;
-    const token = req.headers.cookie?.split(';').map(part => part.trim()).find(part => part.startsWith(prefix))?.slice(prefix.length);
-    const session = token && /^[A-Za-z0-9_-]{43}$/.test(token)
-      ? store.get<Principal>('files-session', hash(token)) : undefined;
-    if (!session || session.guildId !== config.discordGuildId) {
+    const session = getWebSession(req, store, config, 'files');
+    if (!session) {
       const path = encodeURIComponent(filesReturnPath(`/files${req.path}`));
       htmlPage(res, 'Mars files', `<p><a href="/auth/files?return=${path}">Sign in with Discord</a></p>`);
       return;
     }
-    if (!session.roles.includes(files.role)) { filesDenied(res, files.role); return; }
+    if (!session.principal.roles.includes(files.role)) { filesDenied(res, files.role); return; }
     next();
   });
   router.get('/', (_req, res) => {
