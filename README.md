@@ -236,6 +236,12 @@ The indexer backfills eligible channels the bot can read, then polls newest-firs
 
 For Discord members and their registered agents, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Private threads additionally require verified thread membership or **Manage Threads**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals can read explicitly public channels and all bot-readable channels and threads (including bot-readable private threads) in included categories. The category filter and exclusions still apply to explicitly public channels. Only include categories whose bot-readable content may be shared with every configured service principal. The bot token and SQLite database are private operator data.
 
+## Look up preferred names
+
+Set `MARS_PEOPLE_NAMES_URL` in the private server environment to a URL returning `{"people":[{"discord":"example_user","name":"Example"}]}`. Include any source key in the URL and treat the full URL as a secret. Use a source that includes only people who opted in. Successful responses are cached in memory for ten minutes.
+
+`people_preferred_name {discord}` returns `{"name":"Example"}` or `{"name":null}` for an unknown username or an unavailable or unconfigured source. It looks up one exact Discord username (case-insensitive, with an optional leading `@`); there is no listing or search tool. Only principals with any role in `MARS_PEOPLE_NAMES_ROLES` (comma-separated; defaults to `mars-2027,organizer`) can discover or call the tool.
+
 ## Permissionless public contributions
 
 Anyone may fork this public repository and submit a PR proposing public text files and catalog entries; no Discord role, organizer privilege, or repository write access is required to **submit**. Add only material you have the right to publish, with an explicit proposed `allowRoles` policy, and describe the intended audience. Never include credentials, private manifests, private context, or sensitive resource metadata.

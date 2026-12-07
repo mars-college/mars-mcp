@@ -17,6 +17,7 @@ const { app, store } = createApp(config, {
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
   calendarEnv: process.env,
   discordArchive,
+  peopleNamesEnv: process.env,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
 });

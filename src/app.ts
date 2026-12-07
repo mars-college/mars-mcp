@@ -17,6 +17,7 @@ import { filesRouter } from './files-web.js';
 import { DiscordArchive, registerDiscordSearch } from './discord-archive.js';
 import { AgentAuth, agentProtocolRouter } from './agent-auth.js';
 import { agentsWebRouter } from './agents-web.js';
+import { createPeopleNames, registerPeopleNames } from './people-names.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -25,8 +26,10 @@ const SCOPES = ['mars.read'];
 export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & {
   fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
   discordArchive?: DiscordArchive;
+  peopleNamesEnv?: NodeJS.ProcessEnv;
 } = {}) {
   const catalog = loadMarsResources(options);
+  const peopleNames = createPeopleNames(options.peopleNamesEnv ?? {});
   const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
   if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
     throw new Error('The mars://files/ resource namespace is reserved for shared files');
@@ -99,6 +102,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     if (files) registerFileTools(server, req.auth!, files);
     registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options });
     if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
+    registerPeopleNames(server, req.auth!, peopleNames);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
     transport.onerror = () => console.error(`[${SERVICE}] MCP transport error`);

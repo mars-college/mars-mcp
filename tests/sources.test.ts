@@ -13,6 +13,7 @@ import { hash, now } from '../src/auth-store.js';
 import type { AuthConfig } from '../src/auth-types.js';
 import { calendarRange, calendarToday, createCalendar } from '../src/calendar.js';
 import { DiscordArchive, discordArchiveEnvironment } from '../src/discord-archive.js';
+import { createPeopleNames } from '../src/people-names.js';
 import { loadMarsResources } from '../src/resources.js';
 
 const GUILD = '100', BOT = '200', MEMBER = '201', OWNER = '202', ADMIN = '203', OUTSIDER = '204';
@@ -23,6 +24,8 @@ const config: AuthConfig = {
   servicePrincipals: [
     { name: 'fixture-agent', tokenSha256: hash('fixture-agent'), roles: ['schedule'] },
     { name: 'no-calendar', tokenSha256: hash('no-calendar'), roles: [] },
+    { name: 'fixture-cohort', tokenSha256: hash('fixture-cohort'), roles: ['mars-2027'] },
+    { name: 'fixture-organizer', tokenSha256: hash('fixture-organizer'), roles: ['organizer'] },
   ],
 };
 
@@ -45,6 +48,65 @@ async function runningMcp(t: TestContext, options: Parameters<typeof createApp>[
     return client;
   };
 }
+
+test('preferred name lookup follows a keyed feed redirect and caches exact lookups across requests', async t => {
+  let requests = 0;
+  let name = 'Sample Name';
+  const feed = createServer((req, res) => {
+    if (req.url === '/exec?key=fixture-key') {
+      requests++;
+      res.writeHead(302, { Location: '/body' }).end();
+    } else if (req.url === '/body') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ people: [{ discord: ' @Sample_User ', name, email: 'ignored@example.test' }] }));
+    } else {
+      res.writeHead(403).end();
+    }
+  }).listen(0, '127.0.0.1');
+  t.after(() => feed.close());
+  await once(feed, 'listening');
+  const address = feed.address();
+  assert(address && typeof address !== 'string');
+  const env = { MARS_PEOPLE_NAMES_URL: `http://127.0.0.1:${address.port}/exec?key=fixture-key` };
+  const connect = await runningMcp(t, { peopleNamesEnv: env });
+  const member = await connect(MEMBER);
+  const cohort = await connect('fixture-cohort', true);
+  const organizer = await connect('fixture-organizer', true);
+  const tool = 'people_preferred_name';
+  assert(!(await member.listTools()).tools.some(entry => entry.name === tool));
+  const denied = await member.callTool({ name: tool, arguments: { discord: 'sample_user' } });
+  assert(denied.isError);
+  assert.equal(requests, 0);
+  assert((await cohort.listTools()).tools.some(entry => entry.name === tool));
+  const [known, prefix] = await Promise.all([
+    cohort.callTool({ name: tool, arguments: { discord: '@SAMPLE_USER' } }),
+    organizer.callTool({ name: tool, arguments: { discord: 'sample' } }),
+  ]);
+  assert.deepEqual(known.structuredContent, { name });
+  assert.deepEqual(prefix.structuredContent, { name: null });
+  assert.equal(requests, 1);
+
+  let clock = 0;
+  const source = createPeopleNames(env, () => clock);
+  assert.equal(await source.lookup('sample_user'), name);
+  name = 'Updated Name';
+  clock = 599_999;
+  assert.equal(await source.lookup('sample_user'), 'Sample Name');
+  clock++;
+  assert.equal(await source.lookup('sample_user'), name);
+  assert.equal(requests, 3);
+});
+
+test('preferred name lookup stays available without a source and honors an explicit role policy', async t => {
+  const connect = await runningMcp(t, { peopleNamesEnv: { MARS_PEOPLE_NAMES_ROLES: ' schedule ' } });
+  const cohort = await connect('fixture-cohort', true);
+  const authorized = await connect('fixture-agent', true);
+  const name = 'people_preferred_name';
+  assert(!(await cohort.listTools()).tools.some(entry => entry.name === name));
+  assert((await authorized.listTools()).tools.some(entry => entry.name === name));
+  const result = await authorized.callTool({ name, arguments: { discord: 'sample_user' } });
+  assert.deepEqual(result.structuredContent, { name: null });
+});
 
 const feed = [
   'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Example//Fixtures//EN',
