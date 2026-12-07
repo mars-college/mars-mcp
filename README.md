@@ -219,21 +219,22 @@ Discovery and both tools respect each entry's `allowRoles`. Successful feeds are
 
 ## Archive and search Discord
 
-Set `MARS_DISCORD_ARCHIVE_PATH` to enable the indexer, using a dedicated mode-`0700` directory on a private persistent volume. Run one MCP process per archive and use a separate database for each guild. Use `DISCORD_BOT_TOKEN` for a bot installed in the `DISCORD_GUILD_ID` server. The bot needs **View Channel** and **Read Message History** in each indexed channel, plus **Message Content Intent** enabled in the Discord Developer Portal so Discord returns message text. It does not need Administrator, Manage Messages, or a second gateway connection.
+Set `MARS_DISCORD_ARCHIVE_PATH` to enable the indexer on a private persistent volume. Use a mode-`0700` directory or a private mode-`0750` directory shared with a trusted group; the database is mode `0600`. Run one MCP process per archive and use a separate database for each guild. Use `DISCORD_BOT_TOKEN` for a bot installed in the `DISCORD_GUILD_ID` server. The bot needs **View Channel** and **Read Message History** in each indexed channel, plus **Message Content Intent** enabled in the Discord Developer Portal so Discord returns message text. It does not need Administrator, Manage Messages, or a second gateway connection.
 
 | Optional setting | Effect |
 |---|---|
+| `MARS_DISCORD_INCLUDED_CATEGORIES` | JSON array of category ID strings. Only text and announcement channels in those categories and their bot-readable active and archived threads are indexed. New channels and threads are picked up automatically. Unset to index eligible channels across the guild without threads; `[]` indexes none. |
 | `MARS_DISCORD_PUBLIC_CHANNELS` | JSON array of channel ID strings that service principals may search. Defaults to `[]`. |
-| `MARS_DISCORD_EXCLUDED_CHANNELS` | JSON array of channel ID strings to omit from the archive and search, even if also marked public. Defaults to `[]`. |
+| `MARS_DISCORD_EXCLUDED_CHANNELS` | JSON array of channel or thread ID strings to omit from the archive and search, even if also marked public. Excluding a channel also excludes its threads. Defaults to `[]`. |
 | `MARS_DISCORD_POLL_SECONDS` | Delay between polls, from 15 to 3600 seconds. Defaults to 60. |
 
-The indexer backfills guild text and announcement channels the bot can read, then polls newest-first. Discord REST has no edit/delete feed, so each poll walks older pages too and updates or removes messages when it reaches them. Initial backfills and large archives can take longer than the polling interval. Threads, forum posts, voice channels, and DMs are not indexed.
+The indexer backfills eligible channels the bot can read, then polls newest-first. Discord REST has no edit/delete feed, so each poll walks older pages too and updates or removes messages when it reaches them. Initial backfills and large archives can take longer than the polling interval. Forum posts, voice channels, and DMs are not indexed.
 
 `discord_search {query, channel?, since?, limit?}` returns ranked matches with the original message link, author, timestamp, content, and links. Use words or double-quoted phrases; all terms must match. `channel` is an exact name or ID, `since` is an ISO timestamp with an offset, and `limit` defaults to 10 (maximum 50).
 
 `discord_recent {channels,since,before,limit?}` lists newest messages without requiring a text match. Specify 1–20 channel ID strings, an inclusive `since` and exclusive `before` as ISO timestamps with offsets. `limit` defaults to 50 (maximum 100); `truncated` means more visible messages matched the window.
 
-For Discord members and their registered agents, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals are limited to the explicitly public channels. The bot token and SQLite database are private operator data.
+For Discord members and their registered agents, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Private threads additionally require verified thread membership or **Manage Threads**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals can read explicitly public channels and all bot-readable channels and threads (including bot-readable private threads) in included categories. The category filter and exclusions still apply to explicitly public channels. Only include categories whose bot-readable content may be shared with every configured service principal. The bot token and SQLite database are private operator data.
 
 ## Permissionless public contributions
 

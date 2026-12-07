@@ -11,6 +11,7 @@ interface ArchiveOptions {
   guildId: string;
   token: string;
   publicChannels: readonly string[];
+  includedCategories?: readonly string[];
   excludedChannels: readonly string[];
   pollSeconds: number;
   fetchRest?: typeof fetch;
@@ -28,12 +29,15 @@ export function discordArchiveEnvironment(guildId: string, env: NodeJS.ProcessEn
   if (!/^\d+$/.test(seconds) || Number(seconds) < 15 || Number(seconds) > 3600) {
     throw new Error('MARS_DISCORD_POLL_SECONDS must be an integer from 15 to 3600');
   }
-  function ids(name: string): string[] {
-    try { return z.array(DiscordId).parse(JSON.parse(env[name]?.trim() || '[]')); }
-    catch { throw new Error(`${name} must be a JSON array of Discord channel ID strings`); }
+  function ids(name: string, value = env[name]?.trim() || '[]', kind = 'channel'): string[] {
+    try { return z.array(DiscordId).parse(JSON.parse(value)); }
+    catch { throw new Error(`${name} must be a JSON array of Discord ${kind} ID strings`); }
   }
   return { path, guildId, token, pollSeconds: Number(seconds),
-    publicChannels: ids('MARS_DISCORD_PUBLIC_CHANNELS'), excludedChannels: ids('MARS_DISCORD_EXCLUDED_CHANNELS') };
+    publicChannels: ids('MARS_DISCORD_PUBLIC_CHANNELS'),
+    excludedChannels: ids('MARS_DISCORD_EXCLUDED_CHANNELS'),
+    includedCategories: env.MARS_DISCORD_INCLUDED_CATEGORIES === undefined ? undefined
+      : ids('MARS_DISCORD_INCLUDED_CATEGORIES', env.MARS_DISCORD_INCLUDED_CATEGORIES.trim(), 'category') };
 }
 
 interface SearchInput { query: string; channel?: string; since?: string; limit: number }
@@ -60,22 +64,23 @@ function messageLinks(message: DiscordMessage): string {
 export class DiscordArchive {
   private readonly db: DatabaseSync;
   private readonly rest: DiscordRest;
-  private readonly publicChannels: ReadonlySet<string>;
   private readonly stop = new AbortController();
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
 
   constructor(private readonly options: ArchiveOptions) {
-    this.publicChannels = new Set(options.publicChannels);
-    this.rest = new DiscordRest(options.guildId, options.token, new Set(options.excludedChannels), options.fetchRest, options.clock);
+    this.rest = new DiscordRest(options.guildId, options.token, {
+      excluded: new Set(options.excludedChannels), publicChannels: new Set(options.publicChannels),
+      includedCategories: options.includedCategories && new Set(options.includedCategories),
+    }, options.fetchRest, options.clock);
     let path = options.path;
     if (path !== ':memory:') {
       path = resolve(path);
       const parent = dirname(path);
       mkdirSync(parent, { recursive: true, mode: 0o700 });
       const info = lstatSync(parent);
-      if (!info.isDirectory() || (info.mode & 0o077) !== 0) {
-        throw new Error('Discord archive requires a private directory (mode 0700)');
+      if (!info.isDirectory() || (info.mode & 0o027) !== 0) {
+        throw new Error('Discord archive requires a private directory not writable by its group');
       }
       try { closeSync(openSync(path, 'wx', 0o600)); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
@@ -230,10 +235,7 @@ export class DiscordArchive {
   }
 
   private async visibleChannels(subject: string): Promise<ReadonlyMap<string, string>> {
-    if (subject.startsWith('service:')) {
-      const channels = await this.rest.botChannels();
-      return new Map([...channels].filter(([id]) => this.publicChannels.has(id)));
-    }
+    if (subject.startsWith('service:')) return this.rest.serviceChannels();
     return DiscordId.safeParse(subject).success ? this.rest.memberChannels(subject) : new Map();
   }
   private formatHit(hit: Hit, visible: ReadonlyMap<string, string>) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -272,4 +273,107 @@ test('Discord REST backfill, poll and ranked MCP search reconcile edits and dele
   t.after(() => reopened.close());
   assert.equal((await reopened.search('service:fixture-agent', { query: 'updated', limit: 10 }))[0]?.id, '1000');
   assert.deepEqual(await reopened.search('service:fixture-agent', { query: 'deleted', limit: 10 }), []);
+});
+
+test('Discord category scope indexes new channels and their threads without escaping the allowlist', async t => {
+  const category = '500', otherCategory = '501', fresh = '502', voice = '503';
+  const active = '504', archived = '505', privateThread = '506', outsideThread = '507', earlier = '508', later = '509';
+  const timestamp = '2025-03-03T00:00:00.000Z';
+  const archiveTime = '2025-03-05T00:00:00.000Z';
+  const channel = (id: string, type: number, parent_id?: string) =>
+    ({ id, name: `channel-${id}`, type, parent_id, permission_overwrites: id === BOT_DENIED
+      ? [{ id: BOT, type: 1, allow: '0', deny: '65536' }] : [] });
+  const threads = (id: string, parent_id: string, type: number, archive_timestamp = archiveTime) =>
+    ({ id, name: `thread-${id}`, type, parent_id, thread_metadata: { archive_timestamp } });
+  const general = channel(PUBLIC, 0, category);
+  const channelList = [channel(category, 4), channel(otherCategory, 4), general, channel(HIDDEN, 0, otherCategory),
+    channel(EXCLUDED, 0, category), channel(BOT_DENIED, 0, category), channel(voice, 2, category)];
+  const activeList = [threads(active, PUBLIC, 11), threads(privateThread, PUBLIC, 12), threads(outsideThread, HIDDEN, 11)];
+  const pages: string[] = [];
+  let memberJoined = false;
+  let clock = 1_000;
+  const fetchRest: typeof fetch = async input => {
+    const url = new URL(String(input));
+    const base = `/api/v10/guilds/${GUILD}`;
+    if (url.pathname === '/api/v10/users/@me') return Response.json({ id: BOT });
+    if (url.pathname === base) return Response.json({ owner_id: OWNER });
+    if (url.pathname === `${base}/roles`) return Response.json([{ id: GUILD, permissions: '66560' }]);
+    if (url.pathname === `${base}/channels`) return Response.json(channelList);
+    if (url.pathname === `${base}/threads/active`) return Response.json({ threads: activeList });
+    if (url.pathname === `${base}/members/${BOT}` || url.pathname === `${base}/members/${MEMBER}`) return Response.json({ roles: [] });
+    if (url.pathname === `/api/v10/channels/${privateThread}/thread-members/${MEMBER}`) {
+      return memberJoined ? Response.json({ id: privateThread, user_id: MEMBER }) : new Response(null, { status: 404 });
+    }
+    const archive = /^\/api\/v10\/channels\/(\d+)\/(?:users\/@me\/)?threads\/archived\/(public|private)$/.exec(url.pathname);
+    if (archive) {
+      const [, parent, type] = archive;
+      assert([PUBLIC, fresh].includes(parent!));
+      if (parent !== PUBLIC) return Response.json({ threads: [], has_more: false });
+      if (type === 'private') {
+        assert(url.pathname.includes('/users/@me/'));
+        return Response.json({ threads: [threads(later, PUBLIC, 12)], has_more: false });
+      }
+      const before = url.searchParams.get('before');
+      if (before === null) return Response.json({ threads: [threads(archived, PUBLIC, 11)], has_more: true });
+      assert.equal(before, archiveTime);
+      return Response.json({ threads: [threads(earlier, PUBLIC, 11, timestamp)], has_more: false });
+    }
+    const page = /^\/api\/v10\/channels\/(\d+)\/messages$/.exec(url.pathname);
+    assert(page);
+    const id = page[1]!;
+    pages.push(id);
+    return Response.json([{ id: String(1000 + Number(id)), channel_id: id, content: 'comet bulletin', timestamp,
+      author: { id: '999', username: 'fixture-user' } }]);
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'mars-discord-category-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'discord.sqlite');
+  const env = { MARS_DISCORD_ARCHIVE_PATH: path, DISCORD_BOT_TOKEN: 'fixture-bot-token',
+    MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([HIDDEN]), MARS_DISCORD_EXCLUDED_CHANNELS: JSON.stringify([EXCLUDED, later]) };
+  assert.throws(() => discordArchiveEnvironment(GUILD, { ...env, MARS_DISCORD_INCLUDED_CATEGORIES: '[500]' }), /category ID strings/);
+  const settings = discordArchiveEnvironment(GUILD, { ...env, MARS_DISCORD_INCLUDED_CATEGORIES: JSON.stringify([category]) })!;
+  const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
+  t.after(() => archive.close());
+  await archive.poll();
+  const ids = (hits: unknown) => (hits as Array<{ channelId: string }>).map(hit => hit.channelId).sort();
+  const initial = [PUBLIC, active, archived, privateThread, earlier].sort();
+  assert.deepEqual([...pages].sort(), initial);
+  const connect = await runningMcp(t, { discordArchive: archive });
+  const service = await connect('fixture-agent', true);
+  const search = async () => {
+    const result = await service.callTool({ name: 'discord_search', arguments: { query: 'comet' } });
+    assert(!result.isError);
+    return ids(result.structuredContent!.messages);
+  };
+  assert.deepEqual(await search(), initial);
+  const recent = async () => {
+    const result = await service.callTool({ name: 'discord_recent', arguments: {
+      channels: [...initial, fresh, HIDDEN, EXCLUDED, BOT_DENIED, outsideThread, voice, later],
+      since: timestamp, before: '2025-03-04T00:00:00.000Z',
+    } });
+    assert(!result.isError);
+    return ids(result.structuredContent!.messages);
+  };
+  assert.deepEqual(await recent(), initial);
+  const memberSearch = () => archive.search(MEMBER, { query: 'comet', limit: 20 });
+  assert.deepEqual(ids(await memberSearch()), initial.filter(id => id !== privateThread));
+  memberJoined = true;
+  clock += 15_001;
+  assert.deepEqual(ids(await memberSearch()), initial);
+
+  general.parent_id = otherCategory;
+  channelList.push(channel(fresh, 5, category));
+  clock += 60_000;
+  await archive.poll();
+  assert.deepEqual(await search(), [fresh]);
+  assert.deepEqual(await recent(), [fresh]);
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.deepEqual(db.prepare('SELECT channel FROM messages').all().map(row => row.channel), [fresh]);
+  } finally { db.close(); }
+  const empty = new DiscordArchive({ ...settings, path: ':memory:', includedCategories: [], fetchRest });
+  try {
+    await empty.poll();
+    assert.deepEqual(await empty.search('service:fixture-agent', { query: 'comet', limit: 10 }), []);
+  } finally { await empty.close(); }
 });
