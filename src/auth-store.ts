@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, openSync, closeSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AgentStore } from './agent-store.js';
+import { ExtensionStore } from './extension-store.js';
 
 export const now = (): number => Math.floor(Date.now() / 1000);
 export const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -71,6 +72,8 @@ export class AuthStore {
       throw error;
     }
   }
+
+  extensionStore(): ExtensionStore { return new ExtensionStore(this.db); }
 
   close(): void { this.db.close(); }
 }

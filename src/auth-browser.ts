@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { AuthConfig, AuthorizationCode, LoginFlow } from './auth-types.js';
+import type { AuthConfig, AuthorizationCode, LoginFlow, WebPage } from './auth-types.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import { DEFAULT_REFRESH_TTL, discordConfigured } from './auth-config.js';
 import { authHeaders, authRateLimit, escapeHtml, htmlPage } from './auth-http.js';
@@ -58,7 +58,7 @@ function deny(res: Response, flow: LoginFlow): void {
   }
 }
 
-export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDiscord: typeof fetch = fetch, filesRole?: string): express.Router {
+export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDiscord: typeof fetch = fetch, filesRole?: string, extensionsEnabled = false): express.Router {
   const router = express.Router();
   router.use(authHeaders, express.urlencoded({ extended: false, limit: '8kb', parameterLimit: 12 }));
   router.use((req, res, next) => {
@@ -77,7 +77,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     res.redirect(303, url.href);
   }
 
-  function startWebSignIn(req: Request, res: Response, kind: 'files' | 'agents'): void {
+  function startWebSignIn(req: Request, res: Response, kind: WebPage): void {
     const browser = cookie(req) || secret();
     const flowId = secret();
     const state = secret();
@@ -85,7 +85,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     const browserHash = hash(browser);
     const flow: LoginFlow = { kind, clientId: `mars-${kind}`, clientName: `Mars ${kind}`,
       scope: 'mars.read', resource: config.resource, expiresAt, status: 'exchanging',
-      browserHash, redirectUri: kind === 'files' ? filesReturnPath(req.query.return) : '/agents' };
+      browserHash, redirectUri: kind === 'files' ? filesReturnPath(req.query.return) : `/${kind}` };
     store.transaction(() => {
       store.put('flow', flowId, flow, expiresAt);
       store.put('discord-state', hash(state), { flowId, browserHash }, expiresAt);
@@ -97,6 +97,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
   const webSignInRate = authRateLimit(store, 'discord', 20);
   if (filesRole) router.get('/files', webSignInRate, (req, res) => startWebSignIn(req, res, 'files'));
   router.get('/agents', webSignInRate, (req, res) => startWebSignIn(req, res, 'agents'));
+  if (extensionsEnabled) router.get('/extensions', webSignInRate, (req, res) => startWebSignIn(req, res, 'extensions'));
 
   router.get('/start', authRateLimit(store, 'start', 30), (req, res) => {
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
@@ -205,12 +206,13 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       flow.status = 'denied';
     }
     if (!store.get<LoginFlow>('flow', id)) { res.status(400).json({ error: 'expired_token' }); return; }
-    if (flow.kind === 'files' || flow.kind === 'agents') {
+    if (flow.kind === 'files' || flow.kind === 'agents' || flow.kind === 'extensions') {
       store.delete('flow', id);
       if (flow.kind === 'files' && !filesRole) { res.sendStatus(404); return; }
+      if (flow.kind === 'extensions' && !extensionsEnabled) { res.sendStatus(404); return; }
       if (flow.principal) {
         setWebSession(res, store, config, flow.kind, flow.principal);
-        res.redirect(303, flow.kind === 'files' ? filesReturnPath(flow.redirectUri) : '/agents');
+        res.redirect(303, flow.kind === 'files' ? filesReturnPath(flow.redirectUri) : `/${flow.kind}`);
       } else if (notMember && flow.kind === 'files' && filesRole) {
         filesDenied(res, filesRole);
       } else {

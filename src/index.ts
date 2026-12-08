@@ -15,7 +15,7 @@ const discordArchive = archiveOptions ? new DiscordArchive(archiveOptions) : und
 const digestOptions = discordDigestEnvironment(process.env);
 if (digestOptions && !discordArchive) throw new Error('Discord digest requires MARS_DISCORD_ARCHIVE_PATH');
 const discordDigest = digestOptions && discordArchive ? new DiscordDigest(discordArchive, digestOptions) : undefined;
-const { app, store } = createApp(config, {
+const { app, store, extensions } = createApp(config, {
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
@@ -23,6 +23,7 @@ const { app, store } = createApp(config, {
   discordArchive,
   discordDigest,
   peopleNamesEnv: process.env,
+  extensionsEnv: process.env,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
   avatarDir: process.env.MARS_AVATAR_DIR?.trim() || undefined,
@@ -31,11 +32,13 @@ if (!discordConfigured(config)) console.warn('[mars-mcp] Discord authentication 
 const server = app.listen(port, host, () => {
   discordArchive?.start();
   discordDigest?.start();
+  extensions?.start();
   console.log(`[mars-mcp] listening on http://${host}:${port}`);
   console.log(`[mars-mcp] issuer ${config.issuer}`);
 });
 server.on('error', async () => {
   console.error('[mars-mcp] listen failed');
+  await extensions?.close();
   await discordDigest?.close();
   await discordArchive?.close();
   store.close();
@@ -47,7 +50,9 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[mars-mcp] ${signal} received, shutting down`);
+    const closingExtensions = extensions?.close();
     server.close(async () => {
+      await closingExtensions;
       await discordDigest?.close();
       await discordArchive?.close();
       store.close();

@@ -21,6 +21,9 @@ import { createPeopleNames, registerPeopleNames } from './people-names.js';
 import { createCalendarWriter, registerCalendarWrites } from './calendar-write.js';
 import { registerDiscordDigest, type DiscordDigest } from './discord-digest.js';
 import { characterAvatars } from './character-avatars.js';
+import { Extensions, extensionsEnvironment } from './extensions.js';
+import { extensionsTransport } from './extensions-mcp.js';
+import { extensionsWebRouter } from './extensions-web.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -33,6 +36,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   fetchCalendarWrite?: typeof fetch;
   discordDigest?: DiscordDigest;
   avatarDir?: string;
+  extensionsEnv?: NodeJS.ProcessEnv;
 } = {}) {
   const catalog = loadMarsResources(options);
   const writeCalendar = createCalendarWriter(options.calendarEnv ?? {}, () => {
@@ -47,7 +51,9 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   if (options.discordDigest && catalog.some(resource => /^mars:\/\/discord\/digest(?:\/|$)/.test(resource.metadata.uri))) {
     throw new Error('The mars://discord/digest resource namespace is reserved for Discord digests');
   }
+  const extensionOptions = extensionsEnvironment(options.extensionsEnv ?? {});
   const store = new AuthStore(config.databasePath);
+  const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions) : undefined;
   const agents = new AgentAuth(store, config, options.fetchDiscord);
   const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
@@ -90,7 +96,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   });
   app.use(mcpAuthRouter(oauthOptions));
   app.use('/auth', deviceAuthRouter(store, config, provider));
-  app.use('/auth', browserAuthRouter(store, config, options.fetchDiscord, files?.role));
+  app.use('/auth', browserAuthRouter(store, config, options.fetchDiscord, files?.role, Boolean(extensions)));
   if (files) app.use('/files', filesRouter(store, config, files));
   app.use('/agents', agentProtocolRouter(store, agents), agentsWebRouter(store, config, agents));
 
@@ -107,6 +113,10 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   });
   const bearer = requireBearerAuth({ verifier: provider, requiredScopes: SCOPES,
     resourceMetadataUrl: `${config.issuer}/.well-known/oauth-protected-resource/mcp` });
+  if (extensions) {
+    app.get('/extensions/jwks.json', (_req, res) => { res.json(extensions.jwks); });
+    app.use('/extensions', extensionsWebRouter(store, config, extensions, bearer));
+  }
   const parseJson = express.json({ limit: avatars ? '1536kb' : '1mb' });
   const mcpRate = authRateLimit(store, 'mcp', 300);
   app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
@@ -119,7 +129,9 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     registerCalendarWrites(server, req.auth!, writeCalendar);
     if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
     registerPeopleNames(server, req.auth!, peopleNames);
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    const transport = extensions
+      ? extensionsTransport(server, req.auth!, extensions, req.body)
+      : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
     transport.onerror = () => console.error(`[${SERVICE}] MCP transport error`);
     res.on('close', () => {
@@ -158,5 +170,5 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     }, id: null });
   };
   app.use(errors);
-  return { app, store, provider };
+  return { app, store, provider, extensions };
 }

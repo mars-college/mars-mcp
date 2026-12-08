@@ -29,8 +29,10 @@ export interface Principal {
   membershipAt: number;
 }
 
+export type WebPage = 'files' | 'agents' | 'extensions';
+
 export interface LoginFlow {
-  kind: 'oauth' | 'device' | 'files' | 'agents';
+  kind: 'oauth' | 'device' | WebPage;
   clientId: string;
   clientName: string;
   resource: string;

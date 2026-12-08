@@ -4,6 +4,8 @@ An authenticated MCP resource server for members' own agents. Express + TypeScri
 
 **Current scope:** Discord-backed authorization, member and service agent registration, versioned cohort files, an operator catalog, Cuelight URL assignment, and user-owned puppet characters through a private gateway. With no operator configuration, only the packaged synthetic demonstration is available. No private resource inventory is included.
 
+Members can also [submit community extensions](EXTENSIONS.md) when an operator enables the extension registry.
+
 ## Local setup
 
 Requirements: Node 22.13+ (use a maintained Node 22/24 LTS), npm, and Python 3.11+ for the optional helper. The scripts explicitly enable Node's SQLite API for runtimes where it is still experimental; an experimental-feature warning is expected on those versions.
