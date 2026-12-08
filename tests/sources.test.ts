@@ -547,7 +547,10 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     assert.equal(path, `/api/v10/channels/${ROLE_ONLY}/messages`);
     return Response.json(restricted);
   };
-  const settings = discordArchiveEnvironment(GUILD, { DISCORD_BOT_TOKEN: 'fixture-token', MARS_DISCORD_ARCHIVE_PATH: ':memory:',
+  const dir = mkdtempSync(join(tmpdir(), 'mars-digest-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const digestPath = join(dir, 'discord.sqlite');
+  const settings = discordArchiveEnvironment(GUILD, { DISCORD_BOT_TOKEN: 'fixture-token', MARS_DISCORD_ARCHIVE_PATH: digestPath,
     MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([PUBLIC, ROLE_ONLY]) })!;
   const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
   const options = discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1' })!;
@@ -562,7 +565,7 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     assert.equal(path, '/v1/chat/completions');
     const body = JSON.parse(String(init?.body));
     assert.equal(body.reasoning_effort, 'low');
-    assert(body.max_tokens <= 1290);
+    assert(body.max_tokens <= 1720);
     const prompt = body.messages[1].content as string;
     prompts.push(prompt);
     const summaries = prompt.startsWith('[')
@@ -580,13 +583,20 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   invalid = true;
   await digest.cycle();
   invalid = false;
-  await digest.cycle(); // Retries the same work when the previous completion was truncated.
-  assert.equal(prompts[1], prompts[0]);
+  await digest.cycle();
+  assert.equal(JSON.parse(prompts[0]!).length, 2);
+  assert.deepEqual(JSON.parse(prompts[1]!), JSON.parse(prompts[0]!).slice(0, 1));
   assert.match(prompts[1]!, /Sample Display/);
   assert.doesNotMatch(prompts[1]!, /secret-fixture/);
   await digest.cycle();
-  assert.match(prompts[2]!, /Summary of general/);
-  assert.doesNotMatch(prompts[2]!, /Workshop announced/);
+  assert.deepEqual(JSON.parse(prompts[2]!), JSON.parse(prompts[0]!).slice(1));
+  await digest.cycle();
+  assert.match(prompts[3]!, /Summary of general/);
+  assert.doesNotMatch(prompts[3]!, /Workshop announced/);
+  const usageDb = new DatabaseSync(digestPath, { readOnly: true });
+  try {
+    assert.deepEqual(usageDb.prepare('SELECT complete FROM discord_digest_cycles ORDER BY rowid').all().map(row => row.complete), [0, 1, 1, 1]);
+  } finally { usageDb.close(); }
   assert(logs.some(line => line.includes('backfill complete channels=2')));
 
   const connect = await runningMcp(t, { discordArchive: archive, discordDigest: digest });
@@ -608,33 +618,33 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   open.push(message(PUBLIC, 'New planning date'));
   await archive.poll();
   await digest.cycle();
-  assert.equal(prompts.length, 3);
+  assert.equal(prompts.length, 4);
   clock += 15 * 60_000;
   await digest.cycle();
-  const batch = JSON.parse(prompts[3]!);
+  const batch = JSON.parse(prompts[4]!);
   assert.equal(batch.length, 1);
   assert.equal(batch[0].previous, 'Summary of general.');
   assert.equal(batch[0].messages.length, 1);
   assert.equal(batch[0].messages[0][2], 'New planning date');
   await digest.cycle();
-  assert.equal(prompts.length, 5);
+  assert.equal(prompts.length, 6);
   await digest.cycle();
-  assert.equal(prompts.length, 5);
+  assert.equal(prompts.length, 6);
   for (let i = 0; i < 12; i++) open.push(message(PUBLIC, `Plan ${i}`));
   await archive.poll();
   await digest.cycle();
-  assert.equal(JSON.parse(prompts[5]!)[0].messages.length, 12);
+  assert.equal(JSON.parse(prompts[6]!)[0].messages.length, 12);
   await digest.cycle();
 
   await digest.close();
   const resumed = new DiscordDigest(archive, options, runtime);
   t.after(() => resumed.close());
   await resumed.cycle();
-  assert.equal(prompts.length, 7);
+  assert.equal(prompts.length, 8);
   open.splice(0, 1);
   await archive.poll();
   assert((await service.callTool({ name: 'discord_digest', arguments: {} })).isError, 'a deleted source must hide the stale digest');
   await resumed.cycle();
-  assert.equal(JSON.parse(prompts[7]!)[0].previous, '');
-  assert.doesNotMatch(prompts[7]!, /Workshop announced/);
+  assert.equal(JSON.parse(prompts[8]!)[0].previous, '');
+  assert.doesNotMatch(prompts[8]!, /Workshop announced/);
 });

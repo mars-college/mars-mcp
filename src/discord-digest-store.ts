@@ -12,6 +12,10 @@ export interface Candidate { id: string; revision: number; cursor: string; text:
 export interface OverallSource { id: string; revision: number; cursor: string; name: string }
 export interface DigestMessage { id: string; author: string; time: string; content: string }
 interface Overall { text: string; sources: OverallSource[]; updated: number }
+interface DigestCycle {
+  started: number; phase: 'backfill' | 'steady'; kind: 'channels' | 'overall'; count: number;
+  prompt: number; generated: number; elapsed: number; complete: boolean;
+}
 
 const LOW = '0'.repeat(20);
 const READY_COUNT = 12;
@@ -28,6 +32,11 @@ export class DiscordDigestStore {
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), summary TEXT NOT NULL,
         sources TEXT NOT NULL, updated INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS discord_digest_cycles (
+        started INTEGER NOT NULL, phase TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL,
+        prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL, wall_ms INTEGER NOT NULL, complete INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS discord_digest_cycles_started ON discord_digest_cycles(started);
       CREATE TRIGGER IF NOT EXISTS digest_late_message AFTER INSERT ON messages BEGIN
         UPDATE discord_digest_channels SET revision=revision+1, cursor='${LOW}', summary='', updated=0
         WHERE id=new.channel AND new.id <= cursor;
@@ -66,6 +75,12 @@ export class DiscordDigestStore {
       WHERE id=? AND revision=? AND cursor=?
       AND (SELECT count(*) FROM messages WHERE channel=? AND id>? AND id<=?)=?`)
       .run(cursor, text, now, channel.id, channel.revision, channel.cursor, channel.id, channel.cursor, cursor, count);
+  }
+
+  recordCycle({ started, phase, kind, count, prompt, generated, elapsed, complete }: DigestCycle): void {
+    this.db.prepare('INSERT INTO discord_digest_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(started, phase, kind, count, prompt, generated, elapsed, Number(complete));
+    this.db.prepare('DELETE FROM discord_digest_cycles WHERE started < ?').run(started - 30 * 24 * 60 * 60_000);
   }
 
   channels(): DigestSummary[] {

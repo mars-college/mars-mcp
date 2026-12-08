@@ -19,6 +19,7 @@ const BETWEEN_CALLS_MS = 3000;
 interface DigestOptions { origin: URL; key?: string; title: string }
 interface DigestEntry { uri: string; channel?: string; name: string; text: string; updated: number }
 interface BatchChannel { candidate: Candidate; cursor: string; count: number; input: string }
+class DigestTokenLimit extends Error {}
 interface DigestRuntime {
   fetchModel?: typeof fetch;
   now?: () => number;
@@ -63,6 +64,7 @@ export class DiscordDigest {
   private readonly stop = new AbortController();
   private timer?: NodeJS.Timeout;
   private running?: Promise<number>;
+  private batchWidth = BATCH_CHANNELS;
 
   constructor(private readonly archive: DiscordArchive, private readonly options: DigestOptions, runtime: DigestRuntime = {}) {
     this.store = archive.createDigestStore();
@@ -110,8 +112,8 @@ export class DiscordDigest {
     return response;
   }
 
-  private async summarize(kind: 'channels' | 'overall', phase: string, input: string, count: number): Promise<string[] | undefined> {
-    const maxTokens = kind === 'channels' ? 240 + 210 * count : 950;
+  private async summarize(kind: 'channels' | 'overall', phase: 'backfill' | 'steady', input: string, count: number): Promise<string[] | undefined> {
+    const maxTokens = kind === 'channels' ? 670 + 210 * count : 1400;
     const body = JSON.stringify({
       messages: [{ role: 'system', content: kind === 'channels' ? channelPrompt : overallPrompt },
         { role: 'user', content: input }],
@@ -130,8 +132,12 @@ export class DiscordDigest {
     const output = completion.parse(await response.json());
     const choice = output.choices[0]!;
     const { prompt_tokens: prompt, completion_tokens: generated } = output.usage;
-    this.log(`[mars-mcp] Discord digest phase=${phase} kind=${kind} channels=${count} prompt_tokens=${prompt} completion_tokens=${generated} wall_ms=${this.now() - started} finish=${choice.finish_reason === 'stop' ? 'stop' : 'incomplete'}`);
-    if (choice.finish_reason !== 'stop' || prompt > (kind === 'channels' ? BATCH_BYTES : OVERALL_BYTES) + 1024 || generated > maxTokens) {
+    const elapsed = this.now() - started;
+    const complete = choice.finish_reason === 'stop';
+    this.store.recordCycle({ started, phase, kind, count, prompt, generated, elapsed, complete });
+    this.log(`[mars-mcp] Discord digest phase=${phase} kind=${kind} channels=${count} prompt_tokens=${prompt} completion_tokens=${generated} wall_ms=${elapsed} finish=${complete ? 'stop' : 'incomplete'}`);
+    if (choice.finish_reason === 'length') throw new DigestTokenLimit();
+    if (!complete || prompt > (kind === 'channels' ? BATCH_BYTES : OVERALL_BYTES) + 1024 || generated > maxTokens) {
       throw new Error('Model did not complete within the digest budget');
     }
     const summaries = z.object({ summaries: z.array(z.string().trim().min(1)).length(count) })
@@ -163,7 +169,7 @@ export class DiscordDigest {
       if (bytes + size + 1 > BATCH_BYTES) break;
       batch.push({ candidate, cursor, count, input: input + ']}' });
       bytes += size + 1;
-      if (batch.length === BATCH_CHANNELS) break;
+      if (batch.length === this.batchWidth) break;
     }
     return batch;
   }
@@ -175,7 +181,13 @@ export class DiscordDigest {
     const overall = this.store.overall();
     const phase = overall ? 'steady' : 'backfill';
     if (batch.length) {
-      const summaries = await this.summarize('channels', phase, `[${batch.map(row => row.input).join(',')}]`, batch.length);
+      const summaries = await this.summarize('channels', phase, `[${batch.map(row => row.input).join(',')}]`, batch.length)
+        .catch(error => {
+          if (!(error instanceof DigestTokenLimit) || batch.length === 1) throw error;
+          this.batchWidth = Math.floor(batch.length / 2);
+          return null;
+        });
+      if (summaries === null) return BETWEEN_CALLS_MS;
       if (!summaries) return BUSY_BACKOFF_MS;
       for (const [i, row] of batch.entries()) {
         if (this.archive.digestChannels()?.has(row.candidate.id)) {
