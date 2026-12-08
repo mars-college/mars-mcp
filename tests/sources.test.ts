@@ -557,6 +557,7 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   const prompts: string[] = [], paths: string[] = [], logs: string[] = [];
   let busy = 1;
   let invalid = false;
+  let changed = false;
   const fetchModel: typeof fetch = async (input, init) => {
     const path = new URL(String(input)).pathname;
     paths.push(path);
@@ -569,7 +570,9 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     const prompt = body.messages[1].content as string;
     prompts.push(prompt);
     const summaries = prompt.startsWith('[')
-      ? JSON.parse(prompt).map(({ channel }: { channel: string }) => `Summary of ${channel}.`) : ['Cross-channel overview.'];
+      ? JSON.parse(prompt).map(({ channel }: { channel: string }) =>
+          changed && channel === 'general' ? 'Updated overview of general.' : `Summary of ${channel}.`)
+      : ['Cross-channel overview.'];
     return Response.json({ choices: [{ finish_reason: invalid ? 'length' : 'stop', message: { content: JSON.stringify({ summaries }) } }],
       usage: { prompt_tokens: 230, completion_tokens: 24 } });
   };
@@ -627,24 +630,25 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   assert.equal(batch[0].messages.length, 1);
   assert.equal(batch[0].messages[0][2], 'New planning date');
   await digest.cycle();
-  assert.equal(prompts.length, 6);
+  assert.equal(prompts.length, 5, 'an unchanged channel summary needs no new overall completion');
   await digest.cycle();
-  assert.equal(prompts.length, 6);
+  assert.equal(prompts.length, 5);
   for (let i = 0; i < 12; i++) open.push(message(PUBLIC, `Plan ${i}`));
+  changed = true;
   await archive.poll();
   await digest.cycle();
-  assert.equal(JSON.parse(prompts[6]!)[0].messages.length, 12);
+  assert.equal(JSON.parse(prompts[5]!)[0].messages.length, 12);
   await digest.cycle();
 
   await digest.close();
   const resumed = new DiscordDigest(archive, options, runtime);
   t.after(() => resumed.close());
   await resumed.cycle();
-  assert.equal(prompts.length, 8);
+  assert.equal(prompts.length, 7);
   open.splice(0, 1);
   await archive.poll();
   assert((await service.callTool({ name: 'discord_digest', arguments: {} })).isError, 'a deleted source must hide the stale digest');
   await resumed.cycle();
-  assert.equal(JSON.parse(prompts[8]!)[0].previous, '');
-  assert.doesNotMatch(prompts[8]!, /Workshop announced/);
+  assert.equal(JSON.parse(prompts[7]!)[0].previous, '');
+  assert.doesNotMatch(prompts[7]!, /Workshop announced/);
 });

@@ -189,11 +189,20 @@ export class DiscordDigest {
         });
       if (summaries === null) return BETWEEN_CALLS_MS;
       if (!summaries) return BUSY_BACKOFF_MS;
+      let advanced = false;
       for (const [i, row] of batch.entries()) {
-        if (this.archive.digestChannels()?.has(row.candidate.id)) {
-          this.store.saveChannel(row.candidate, row.cursor, row.count, summaries[i]!, this.now());
+        const { candidate, cursor, count } = row;
+        const text = summaries[i]!;
+        if (!this.archive.digestChannels()?.has(candidate.id) || !this.store.saveChannel(candidate, cursor, count, text, this.now())) continue;
+        if (candidate.text !== text) continue;
+        const source = overall?.sources.find(source => source.id === candidate.id
+          && source.revision === candidate.revision && source.cursor === candidate.cursor);
+        if (source) {
+          source.cursor = cursor;
+          advanced = true;
         }
       }
+      if (advanced && overall) this.store.updateOverallSources(overall.sources);
       return BETWEEN_CALLS_MS;
     }
     const rows = this.store.channels().filter(row => channels.has(row.id));

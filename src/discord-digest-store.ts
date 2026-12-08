@@ -68,13 +68,14 @@ export class DiscordDigestStore {
       FROM messages WHERE channel=? AND id>? ORDER BY id LIMIT ?`).all(channel.id, channel.cursor, limit) as unknown as DigestMessage[];
   }
 
-  saveChannel(channel: Candidate, cursor: string, count: number, text: string, now: number): void {
+  saveChannel(channel: Candidate, cursor: string, count: number, text: string, now: number): boolean {
     // An archive page may insert a late message into the in-flight prefix.
     // Never advance past that message unless it was in the model input.
-    this.db.prepare(`UPDATE discord_digest_channels SET cursor=?, summary=?, updated=?
+    return this.db.prepare(`UPDATE discord_digest_channels SET cursor=?, summary=?, updated=?
       WHERE id=? AND revision=? AND cursor=?
       AND (SELECT count(*) FROM messages WHERE channel=? AND id>? AND id<=?)=?`)
-      .run(cursor, text, now, channel.id, channel.revision, channel.cursor, channel.id, channel.cursor, cursor, count);
+      .run(cursor, text, now, channel.id, channel.revision, channel.cursor, channel.id, channel.cursor, cursor, count)
+      .changes !== 0;
   }
 
   recordCycle({ started, phase, kind, count, prompt, generated, elapsed, complete }: DigestCycle): void {
@@ -92,6 +93,10 @@ export class DiscordDigestStore {
     const row = this.db.prepare('SELECT summary AS text, sources, updated FROM discord_digest_overall').get();
     if (!row) return;
     return { text: row.text as string, updated: row.updated as number, sources: JSON.parse(row.sources as string) };
+  }
+
+  updateOverallSources(sources: OverallSource[]): void {
+    this.db.prepare('UPDATE discord_digest_overall SET sources=? WHERE singleton=1').run(JSON.stringify(sources));
   }
 
   saveOverall(sources: OverallSource[], text: string, now: number) {
