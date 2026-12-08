@@ -11,7 +11,7 @@ export interface DigestSummary {
 export interface Candidate { id: string; revision: number; cursor: string; text: string; pending: number; latest: string }
 export interface OverallSource { id: string; revision: number; cursor: string; name: string }
 export interface DigestMessage { id: string; author: string; time: string; content: string }
-interface Overall { text: string; sources: OverallSource[]; updated: number }
+interface Overall { text: string; sources: OverallSource[]; updated: number; currentFormat: boolean }
 interface DigestCycle {
   started: number; phase: 'backfill' | 'steady'; kind: 'channels' | 'overall'; count: number;
   prompt: number; generated: number; elapsed: number; complete: boolean;
@@ -20,6 +20,7 @@ interface DigestCycle {
 const LOW = '0'.repeat(20);
 const READY_COUNT = 12;
 const QUIET_MS = 15 * 60_000;
+const OVERALL_FORMAT = 2;
 
 export class DiscordDigestStore {
   constructor(private readonly db: DatabaseSync) {
@@ -31,6 +32,10 @@ export class DiscordDigestStore {
       CREATE TABLE IF NOT EXISTS discord_digest_overall (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), summary TEXT NOT NULL,
         sources TEXT NOT NULL, updated INTEGER NOT NULL
+      );
+      -- Keep the original overall table writable by an earlier deployed revision.
+      CREATE TABLE IF NOT EXISTS discord_digest_overall_format (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), updated INTEGER NOT NULL, format INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS discord_digest_cycles (
         started INTEGER NOT NULL, phase TEXT NOT NULL, kind TEXT NOT NULL, count INTEGER NOT NULL,
@@ -90,9 +95,11 @@ export class DiscordDigestStore {
   }
 
   overall(): Overall | undefined {
-    const row = this.db.prepare('SELECT summary AS text, sources, updated FROM discord_digest_overall').get();
+    const row = this.db.prepare(`SELECT summary AS text, sources, o.updated, f.format
+      FROM discord_digest_overall o LEFT JOIN discord_digest_overall_format f ON f.updated=o.updated`).get();
     if (!row) return;
-    return { text: row.text as string, updated: row.updated as number, sources: JSON.parse(row.sources as string) };
+    return { text: row.text as string, updated: row.updated as number, sources: JSON.parse(row.sources as string),
+      currentFormat: row.format === OVERALL_FORMAT };
   }
 
   updateOverallSources(sources: OverallSource[]): void {
@@ -103,5 +110,7 @@ export class DiscordDigestStore {
     this.db.prepare(`INSERT INTO discord_digest_overall VALUES (1, ?, ?, ?)
       ON CONFLICT(singleton) DO UPDATE SET summary=excluded.summary, sources=excluded.sources, updated=excluded.updated`)
       .run(text, JSON.stringify(sources), now);
+    this.db.prepare(`INSERT INTO discord_digest_overall_format VALUES (1, ?, ?)
+      ON CONFLICT(singleton) DO UPDATE SET updated=excluded.updated, format=excluded.format`).run(now, OVERALL_FORMAT);
   }
 }

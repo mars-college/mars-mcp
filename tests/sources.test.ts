@@ -569,11 +569,11 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     assert(body.max_tokens <= 1720);
     const prompt = body.messages[1].content as string;
     prompts.push(prompt);
-    const summaries = prompt.startsWith('[')
-      ? JSON.parse(prompt).map(({ channel }: { channel: string }) =>
-          changed && channel === 'general' ? 'Updated overview of general.' : `Summary of ${channel}.`)
-      : ['Cross-channel overview.'];
-    return Response.json({ choices: [{ finish_reason: invalid ? 'length' : 'stop', message: { content: JSON.stringify({ summaries }) } }],
+    const data = prompt.startsWith('[') ? {
+      summaries: JSON.parse(prompt).map(({ channel }: { channel: string }) =>
+        changed && channel === 'general' ? 'Updated overview of general.' : `Summary of ${channel}.`),
+    } : { discussion: '- Cross-channel overview.', plans: '- Plan example.', dates: '- Date example.', questions: '- Question example.' };
+    return Response.json({ choices: [{ finish_reason: invalid ? 'length' : 'stop', message: { content: JSON.stringify(data) } }],
       usage: { prompt_tokens: 230, completion_tokens: 24 } });
   };
   const runtime = { fetchModel, now: () => clock, log: (line: string) => logs.push(line) };
@@ -611,6 +611,10 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     [uri, `${uri}/${PUBLIC}`, `${uri}/${ROLE_ONLY}`]);
   const overall = await service.readResource({ uri });
   assert.match(JSON.stringify(overall), /Mars 2027 so far/);
+  assert.match(JSON.stringify(overall), /## Projects and discussion/);
+  assert.match(JSON.stringify(overall), /## Decisions and practical plans/);
+  assert.match(JSON.stringify(overall), /## Dates and arrivals/);
+  assert.match(JSON.stringify(overall), /## Open questions/);
   assert.match(JSON.stringify(await service.callTool({ name: 'discord_digest', arguments: {} })), /Cross-channel overview/);
   assert.match(JSON.stringify(await member.callTool({ name: 'discord_digest', arguments: { channel: 'general' } })), /Summary of general/);
   assert((await member.callTool({ name: 'discord_digest', arguments: {} })).isError);
@@ -645,10 +649,16 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   t.after(() => resumed.close());
   await resumed.cycle();
   assert.equal(prompts.length, 7);
+  const earlier = new DatabaseSync(digestPath);
+  try { earlier.exec('DELETE FROM discord_digest_overall_format'); }
+  finally { earlier.close(); }
+  await resumed.cycle();
+  assert.match(prompts[7]!, /Updated overview of general/, 'a format upgrade refreshes only the overall output');
+  assert(!prompts[7]!.startsWith('['));
   open.splice(0, 1);
   await archive.poll();
   assert((await service.callTool({ name: 'discord_digest', arguments: {} })).isError, 'a deleted source must hide the stale digest');
   await resumed.cycle();
-  assert.equal(JSON.parse(prompts[7]!)[0].previous, '');
-  assert.doesNotMatch(prompts[7]!, /Workshop announced/);
+  assert.equal(JSON.parse(prompts[8]!)[0].previous, '');
+  assert.doesNotMatch(prompts[8]!, /Workshop announced/);
 });
