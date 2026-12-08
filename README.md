@@ -87,6 +87,15 @@ the numeric `req.auth.extra.subject` issued by Discord login, never a caller
 argument. The gateway enforces ownership and permitted output channels.
 Upstream failures are tool errors without exposing credentials or upstream bodies.
 
+Create and update require an HTTPS `avatarUrl`. Set `MARS_AVATAR_DIR` to a persistent
+directory outside the checkout and `PUBLIC_URL` to your public HTTPS origin
+to enable `character_avatar_upload`. Supply exactly one of `imageBase64`
+(standard Base64, without a data URL prefix) or `imageUrl` (direct public
+HTTPS, without redirects). PNG, JPEG and WebP are limited to 1 MiB.
+The result contains `avatarUrl`; images are public and cached under
+`/avatars/<sha256>.<ext>`. The directory tool lists name, description, owner
+Discord ID, mode, avatar and the role mention used to address each character.
+
 
 ## Shared cohort files
 

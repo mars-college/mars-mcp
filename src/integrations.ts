@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { videoMedia, type VideoOptions } from './cuelight-video.js';
+import { maxAvatarBase64Length, type UploadAvatar } from './character-avatars.js';
 
 export interface IntegrationOptions extends VideoOptions {
   cuelightUrl?: string;
@@ -22,7 +23,7 @@ export function integrationEnvironment(): IntegrationOptions {
 }
 
 
-export function registerIntegrationTools(server: McpServer, auth: AuthInfo, options: IntegrationOptions): void {
+export function registerIntegrationTools(server: McpServer, auth: AuthInfo, options: IntegrationOptions, uploadAvatar?: UploadAvatar): void {
   if (!Array.isArray(auth.extra?.roles) || !auth.extra.roles.includes('mars-2027')) return;
   const send = options.fetchIntegration ?? fetch;
   const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] });
@@ -109,8 +110,13 @@ export function registerIntegrationTools(server: McpServer, auth: AuthInfo, opti
   const userOnly = <T,>(fn: (args: T) => Promise<unknown>) => async (args: T) => actor
     ? guarded(fn)(args) : failure('Discord user authentication required; service principals cannot manage characters');
   const id = z.string().min(1).max(200);
-  const profile = { name: z.string().min(1).max(80), description: z.string().max(2000), avatarUrl: z.string().url().optional() };
-  server.registerTool('characters_list', { description: 'List community characters (Discord users only).', inputSchema: {} }, userOnly(() => gateway('/v1/characters')));
+  const profile = { name: z.string().min(1).max(80), description: z.string().max(2000),
+    avatarUrl: z.string().url().refine(value => new URL(value).protocol === 'https:', 'Use an HTTPS avatar URL') };
+  if (uploadAvatar) server.registerTool('character_avatar_upload', {
+    description: 'Host a public character avatar (PNG, JPEG or WebP, up to 1 MiB). Pass standard Base64 or a direct public HTTPS image URL. Use the returned avatarUrl when creating a character.',
+    inputSchema: { imageBase64: z.string().max(maxAvatarBase64Length).optional(), imageUrl: z.string().url().max(4096).optional() },
+  }, userOnly(uploadAvatar));
+  server.registerTool('characters_list', { description: 'List community characters, including their role mentions.', inputSchema: {} }, userOnly(() => gateway('/v1/characters')));
   server.registerTool('character_create', { description: 'Create your external puppet character.', inputSchema: profile }, userOnly(args => gateway('/v1/characters', 'POST', args)));
   server.registerTool('character_update', { description: 'Update a character you own.', inputSchema: { id, name: profile.name.optional(), description: profile.description.optional(), avatarUrl: profile.avatarUrl } }, userOnly(({ id, ...args }) => gateway(`/v1/characters/${encodeURIComponent(id)}`, 'PATCH', args)));
   server.registerTool('character_delete', { description: 'Delete a character you own.', inputSchema: { id } }, userOnly(({ id }) => gateway(`/v1/characters/${encodeURIComponent(id)}`, 'DELETE', {})));

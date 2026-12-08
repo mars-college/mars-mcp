@@ -20,6 +20,7 @@ import { agentsWebRouter } from './agents-web.js';
 import { createPeopleNames, registerPeopleNames } from './people-names.js';
 import { createCalendarWriter, registerCalendarWrites } from './calendar-write.js';
 import { registerDiscordDigest, type DiscordDigest } from './discord-digest.js';
+import { characterAvatars } from './character-avatars.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -31,6 +32,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   peopleNamesEnv?: NodeJS.ProcessEnv;
   fetchCalendarWrite?: typeof fetch;
   discordDigest?: DiscordDigest;
+  avatarDir?: string;
 } = {}) {
   const catalog = loadMarsResources(options);
   const writeCalendar = createCalendarWriter(options.calendarEnv ?? {}, () => {
@@ -38,6 +40,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   }, options.fetchCalendarWrite);
   const peopleNames = createPeopleNames(options.peopleNamesEnv ?? {});
   const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
+  const avatars = options.avatarDir ? characterAvatars(options.avatarDir, config.issuer) : undefined;
   if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
     throw new Error('The mars://files/ resource namespace is reserved for shared files');
   }
@@ -65,6 +68,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     app.get(path, (_req, res) => { res.set('Access-Control-Allow-Origin', '*').json(protectedMetadata); });
   }
   app.get('/healthz', (_req, res) => { res.json({ ok: true, service: SERVICE, version: VERSION }); });
+  if (avatars) app.use('/avatars', avatars.serve);
 
   // Bound parsers before the SDK's endpoints, without parsing unauthenticated MCP bodies.
   app.use(['/authorize', '/token', '/revoke'], express.urlencoded({ extended: false, limit: '16kb', parameterLimit: 30 }));
@@ -103,14 +107,14 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   });
   const bearer = requireBearerAuth({ verifier: provider, requiredScopes: SCOPES,
     resourceMetadataUrl: `${config.issuer}/.well-known/oauth-protected-resource/mcp` });
-  const parseJson = express.json({ limit: '1mb' });
+  const parseJson = express.json({ limit: avatars ? '1536kb' : '1mb' });
   const mcpRate = authRateLimit(store, 'mcp', 300);
   app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
     const server = new McpServer({ name: SERVICE, version: VERSION }, { capabilities: { tools: {} } });
     registerMarsTools(server);
     registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
     if (files) registerFileTools(server, req.auth!, files);
-    registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options });
+    registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
     if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
     registerCalendarWrites(server, req.auth!, writeCalendar);
     if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);

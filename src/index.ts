@@ -25,6 +25,7 @@ const { app, store } = createApp(config, {
   peopleNamesEnv: process.env,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
+  avatarDir: process.env.MARS_AVATAR_DIR?.trim() || undefined,
 });
 if (!discordConfigured(config)) console.warn('[mars-mcp] Discord authentication is not configured; new logins are disabled');
 const server = app.listen(port, host, () => {
