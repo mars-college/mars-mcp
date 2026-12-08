@@ -6,6 +6,8 @@
 2. Sign in to Mars MCP with Discord and call `extension_submit` with `{ "slug": "weather", "name": "Weather", "description": "Find a local forecast.", "url": "https://weather.example.org/mcp" }`. Use 1–22 lowercase letters, digits, or hyphens for the slug, starting with a letter or digit.
 3. Check `/extensions` or `extensions_list`. Once approved, reconnect or refresh tools in your MCP client to see names like `ext_weather__forecast`.
 
+To replace your submission, send `extension_submit` again with the same slug. The replacement goes through review before it is callable.
+
 Mars runs no extension code. It only proxies the reviewed tools, not the upstream server's resources, prompts, instructions, server-initiated requests, or tasks. Tools are labeled `[Community]` in their descriptions and annotation titles and carry `_meta["mars/community"] = true`. The published JSON Schemas are the upstream schemas; the upstream tool validates its own arguments. Community tool arguments and results go to or come from the external host. Do not send secrets or private data to a tool you don't trust.
 
 ## Caller identity
@@ -14,7 +16,7 @@ Discovery is anonymous. Only `tools/call` receives an `Authorization: Bearer` Ed
 
 ## Review and operation
 
-`MARS_EXTENSIONS_TIER` opts in and sets the default. In **open**, successful protocol discovery publishes automatically. In **agent**, an idle local model recommends approval or rejection and that decision takes effect automatically. In **human**, the report appears in the organizer queue at `/extensions`, where an organizer chooses Approve or Reject. The JSON equivalent is `POST /extensions/<slug>` with `{ "revision": 2, "action": "approve" }` using a Discord organizer OAuth bearer. A stale revision is refused. Organizer notifications are page-only.
+`MARS_EXTENSIONS_TIER` opts in and sets the default. In **open**, successful protocol discovery publishes automatically. In **agent**, an idle local model recommends approval or rejection and that decision takes effect automatically. In **human**, the report appears in the organizer queue at `/extensions`, where an organizer chooses Approve or Reject. A Discord organizer can also call `extension_review {slug, revision, decision}` or `POST /extensions/<slug>` with `{ "revision": 2, "action": "approve" }`. Read the current revision and report with `extensions_list`; stale revisions are refused. Organizer notifications are page-only.
 
 The queued reviewer checks the handshake and tool schemas without ever invoking an unreviewed tool, even one marked read-only. It invokes the model with no tools and no community data, only extension display metadata and the discovered definitions. It waits for both llama.cpp `requests_processing` and `requests_deferred` to be zero; if metrics, model output, or discovery are unavailable, the review stays queued. A report is a recommendation, not a claim about what the server actually runs. The server rechecks tool definitions periodically and before every call, withdrawing the suite and re-queuing review if the definition changes. An unreachable endpoint cannot be called; the last reviewed catalog can still show until a change is observed. An approved endpoint can change behavior without changing its contract.
 

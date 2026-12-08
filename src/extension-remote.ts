@@ -91,7 +91,7 @@ async function* sseMessages(chunks: AsyncIterable<Buffer>): AsyncGenerator<unkno
   for await (const chunk of chunks) {
     const text = decoder.decode(chunk, { stream: true });
     if (!text) continue;
-    let start = skipLF && text[0] === '\n' ? 1 : 0;
+    let start: number = skipLF && text[0] === '\n' ? 1 : 0;
     skipLF = false;
     const breaks = /\r\n|\r|\n/g;
     breaks.lastIndex = start;

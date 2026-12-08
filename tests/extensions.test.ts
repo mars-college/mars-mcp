@@ -99,10 +99,10 @@ test('member submission, idle model review, organizer approval, and signed commu
   const pending = (await call('extensions_list', undefined, f.organizer)).structuredContent.extensions[0];
   assert.equal(pending.state, 'pending');
   assert.equal(pending.report.recommendation, 'approve');
-  const approved = await fetch(`${f.origin}/extensions/demo`, { method: 'POST', headers: {
-    'Content-Type': 'application/json', Authorization: `Bearer ${f.organizer}`,
-  }, body: JSON.stringify({ revision: pending.revision, action: 'approve' }) });
-  assert.equal(approved.status, 204);
+  const approval = { slug: f.submission.slug, revision: pending.revision, decision: 'approve' };
+  assert.equal((await call('extension_review', approval)).isError, true);
+  assert.equal((await call('extension_review', { ...approval, revision: pending.revision - 1 }, f.organizer)).isError, true);
+  assert.match((await call('extension_review', approval, f.organizer)).content[0].text, /approved/);
   const tool = (await f.rpc('tools/list')).tools.find((item: { name: string }) => item.name === 'ext_demo__echo');
   assert.deepEqual(tool.inputSchema, f.schema);
   assert.match(tool.description, /^\[Community\]/);

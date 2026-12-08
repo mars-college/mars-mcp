@@ -32,6 +32,20 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
         { tier: entry.tier, revision: entry.revision, report: entry.report, issue: entry.issue } : {}) }));
     return { content: [{ type: 'text', text: JSON.stringify(entries) }], structuredContent: { extensions: entries } };
   });
+  if (actor.roles.includes('organizer') && auth.extra?.subject === actor.subject) {
+    server.registerTool('extension_review', {
+      description: 'Approve or reject a community extension awaiting organizer review. Read the report and revision from extensions_list first.',
+      inputSchema: { slug: extensionSubmission.shape.slug, revision: z.number().int().positive().safe(), decision: z.enum(['approve', 'reject']) },
+    }, ({ slug, revision, decision }) => {
+      try {
+        extensions.change(actor, slug, revision, decision);
+        return { content: [{ type: 'text', text: `${slug}: ${decision === 'approve' ? 'approved' : 'rejected'}` }] };
+      } catch (error) {
+        if (!(error instanceof ExtensionError)) throw error;
+        return { isError: true, content: [{ type: 'text', text: error.message }] };
+      }
+    });
+  }
 
   const listIds = new Set<RequestId>();
   const callNames = new Set<string>();
