@@ -49,7 +49,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   }
   const store = new AuthStore(config.databasePath);
   const agents = new AgentAuth(store, config, options.fetchDiscord);
-  const provider = new MarsAuthProvider(store, config, agents);
+  const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
   app.disable('x-powered-by');
   app.use(authHeaders);
@@ -57,7 +57,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   const oauthOptions = { provider, issuerUrl: new URL(config.issuer),
     resourceServerUrl: new URL(config.resource), scopesSupported: SCOPES, resourceName: 'Mars College MCP' };
   const metadata = { ...createOAuthMetadata(oauthOptions), issuer: config.issuer,
-    grant_types_supported: ['authorization_code'], token_endpoint_auth_methods_supported: ['none'],
+    grant_types_supported: ['authorization_code', 'refresh_token'], token_endpoint_auth_methods_supported: ['none'],
     revocation_endpoint_auth_methods_supported: ['none'] };
   const protectedMetadata = { resource: config.resource, authorization_servers: [config.issuer],
     scopes_supported: SCOPES, bearer_methods_supported: ['header'], resource_name: 'Mars College MCP' };

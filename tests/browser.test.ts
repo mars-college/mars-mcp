@@ -10,6 +10,7 @@ import type { AuthConfig } from '../src/auth-types.js';
 import type { MarsResourceOptions } from '../src/resources.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
 
 
 interface BrowserFixture {
@@ -28,10 +29,15 @@ async function fixture(t: TestContext, membership = true, roles: string[] = ['22
   assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
   const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: join(dir, 'auth.sqlite'),
-    discordClientId: '1', discordClientSecret: 'fixture-secret', discordGuildId: '3', roleMap: { '22': 'season:2022', '77': 'demo-reader' }, sessionTtl: 900 };
+    discordClientId: '1', discordClientSecret: 'fixture-secret', discordGuildId: '3', discordBotToken: 'fixture-bot',
+    roleMap: { '22': 'season:2022', '77': 'demo-reader' }, sessionTtl: 900 };
   const fetchDiscord: typeof fetch = async (input, options) => {
     const url = String(input);
     if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'private-discord-token' });
+    if (url === 'https://discord.com/api/v10/guilds/3/members/42') {
+      assert.equal(new Headers(options?.headers).get('Authorization'), 'Bot fixture-bot');
+      return membership ? Response.json({ roles }) : new Response(null, { status: 404 });
+    }
     assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer private-discord-token');
     if (url.endsWith('/users/@me')) return Response.json({ id: '42', username: 'Test Martian' });
     if (url.endsWith('/users/@me/guilds/3/member')) {
@@ -96,19 +102,19 @@ async function resourceClient(t: TestContext, f: BrowserFixture) {
   return { client, headers };
 }
 
-test('OAuth discovery through Discord consent to scoped MCP access, then revoke', async t => {
+test('DCR MCP client refreshes automatically after access expires, without another Discord login', async t => {
   const f = await fixture(t);
   const unauth = await f.jsonPost('/mcp', {});
   assert.equal(unauth.status, 401);
   assert.match(unauth.headers.get('www-authenticate')!, /oauth-protected-resource\/mcp/);
   const metadata = await (await fetch(`${f.origin}/.well-known/oauth-authorization-server`)).json();
   assert.equal(metadata.issuer, f.origin);
-  assert.deepEqual(metadata.grant_types_supported, ['authorization_code']);
+  assert.deepEqual(metadata.grant_types_supported, ['authorization_code', 'refresh_token']);
   const registered = await f.jsonPost('/register', { client_name: 'Test MCP client', redirect_uris: ['http://127.0.0.1:4567/callback'],
     token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'] });
   assert.equal(registered.status, 201);
   const client = await registered.json();
-  assert.deepEqual(client.grant_types, ['authorization_code']);
+  assert.deepEqual(client.grant_types, ['authorization_code', 'refresh_token']);
   const verifier = 'a'.repeat(43);
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const params = new URLSearchParams({ client_id: client.client_id, redirect_uri: 'http://127.0.0.1:9876/callback',
@@ -132,20 +138,39 @@ test('OAuth discovery through Discord consent to scoped MCP access, then revoke'
     code_verifier: verifier, redirect_uri: 'http://127.0.0.1:9876/callback', resource: f.config.resource };
   const tokenResponse = await f.browse('/token', tokenRequest);
   assert.equal(tokenResponse.status, 200);
-  const token = await tokenResponse.json();
+  const token = await tokenResponse.json() as OAuthTokens;
+  assert.ok(token.refresh_token);
   assert.equal(token.token_type, 'Bearer');
   assert.equal((await f.browse('/token', tokenRequest)).status, 400);
   const headers = { Authorization: `Bearer ${token.access_token}` };
   const identity = await (await fetch(`${f.origin}/auth/me`, { headers })).json();
   assert.equal(identity.subject, '42');
   assert.deepEqual(identity.roles, ['member', 'season:2022']);
-  const tools = await fetch(`${f.origin}/mcp`, { method: 'POST', headers: { ...headers,
-    'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
-  assert.equal(tools.status, 200);
-  assert.match(await tools.text(), /mars_lookup/);
-  assert.equal((await fetch(`${f.origin}/auth/revoke`, { method: 'POST', headers })).status, 204);
+  let tokens = token;
+  const mcp = new Client({ name: 'refresh-test', version: '1.0' });
+  t.after(() => mcp.close());
+  await mcp.connect(new StreamableHTTPClientTransport(new URL(f.config.resource), {
+    authProvider: {
+      redirectUrl: params.get('redirect_uri')!,
+      clientMetadata: client,
+      clientInformation: () => client,
+      tokens: () => tokens,
+      saveTokens: value => { tokens = value; },
+      redirectToAuthorization: () => assert.fail('Unexpected new Discord login'),
+      saveCodeVerifier: () => assert.fail('Unexpected new authorization'),
+      codeVerifier: () => verifier,
+    },
+  }));
+  assert.ok((await mcp.listTools()).tools.some(tool => tool.name === 'mars_lookup'));
+  const afterExpiry = Date.now() + (token.expires_in! + 1) * 1000;
+  t.mock.method(Date, 'now', () => afterExpiry);
   assert.equal((await fetch(`${f.origin}/auth/me`, { headers })).status, 401);
+  assert.ok((await mcp.listTools()).tools.some(tool => tool.name === 'mars_lookup'));
+  assert.notEqual(tokens.access_token, token.access_token);
+  assert.notEqual(tokens.refresh_token, token.refresh_token);
+  assert.ok(tokens.expires_in! <= 900);
+  assert.equal((await f.browse('/revoke', { client_id: client.client_id, token: tokens.refresh_token! })).status, 200);
+  assert.equal((await fetch(`${f.origin}/auth/me`, { headers: { Authorization: `Bearer ${tokens.access_token}` } })).status, 401);
 });
 
 test('device flow requires explicit consent, single-use delivery, and enforces poll backoff', async t => {

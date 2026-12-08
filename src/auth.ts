@@ -4,14 +4,24 @@ import type { OAuthServerProvider, AuthorizationParams } from '@modelcontextprot
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull, OAuthTokenRevocationRequest, OAuthTokens } from '@modelcontextprotocol/sdk/shared/auth.js';
-import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError, UnsupportedGrantTypeError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidClientMetadataError, InvalidGrantError, InvalidRequestError, InvalidScopeError, InvalidTargetError, InvalidTokenError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import { redirectUriMatches } from '@modelcontextprotocol/sdk/server/auth/handlers/authorize.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, AuthorizationCode, LoginFlow, Principal, StoredAccess } from './auth-types.js';
 import { AgentAuth } from './agent-auth.js';
+import { DEFAULT_REFRESH_TTL } from './auth-config.js';
+import { communityRoles, fetchGuildMember } from './discord-membership.js';
 
 const DEVICE_CLIENT = 'mars-agent-helper';
 const SCOPE = 'mars.read';
+
+interface RefreshFamily {
+  active: string;
+  clientId: string;
+  resource: string;
+  identity: Pick<Principal, 'subject' | 'guildId' | 'username'>;
+  expiresAt: number;
+}
 
 export function validRedirect(value: string): boolean {
   if (value.length > 2048 || value.includes('*') || value.includes('#')) return false;
@@ -26,7 +36,8 @@ export function validRedirect(value: string): boolean {
 export class MarsAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
 
-  constructor(private readonly store: AuthStore, private readonly config: AuthConfig, private readonly agents = new AgentAuth(store, config)) {
+  constructor(private readonly store: AuthStore, private readonly config: AuthConfig,
+    private readonly agents = new AgentAuth(store, config), private readonly fetchDiscord: typeof fetch = fetch) {
     this.clientsStore = {
       getClient: (id) => id === DEVICE_CLIENT ? undefined : store.get<OAuthClientInformationFull>('client', id),
       registerClient: (input) => {
@@ -44,7 +55,7 @@ export class MarsAuthProvider implements OAuthServerProvider {
           client_id: secret(), client_id_issued_at: now(),
           client_name: input.client_name?.slice(0, 200),
           redirect_uris: [...new Set(input.redirect_uris)],
-          token_endpoint_auth_method: 'none', grant_types: ['authorization_code'],
+          token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'],
           response_types: ['code'], scope: SCOPE,
         };
         store.put('client', client.client_id, client, Number.MAX_SAFE_INTEGER);
@@ -99,23 +110,74 @@ export class MarsAuthProvider implements OAuthServerProvider {
             !timingSafeEqual(Buffer.from(actual), Buffer.from(entry.codeChallenge))) throw new InvalidGrantError('PKCE mismatch');
       }
       if (entry.scope !== SCOPE) throw new InvalidScopeError('Only mars.read is supported');
-      const tokens = this.issueAccess(client.client_id, entry.principal);
+      const refreshToken = secret();
+      const familyId = hash(refreshToken);
+      const { subject, guildId, username } = entry.principal;
+      const expiresAt = now() + (this.config.refreshTtl ?? DEFAULT_REFRESH_TTL);
+      const family: RefreshFamily = { active: familyId, clientId: entry.clientId, resource: entry.resource,
+        identity: { subject, guildId, username }, expiresAt };
+      const tokens = this.issueAccess(client.client_id, entry.principal, familyId, expiresAt);
+      this.store.put('refresh-family', familyId, family, expiresAt);
+      this.store.put('refresh-token', familyId, familyId, expiresAt);
       this.store.delete('code', hash(code));
-      return tokens;
+      return { ...tokens, refresh_token: refreshToken };
     });
   }
 
-  async exchangeRefreshToken(): Promise<OAuthTokens> {
-    throw new UnsupportedGrantTypeError('Refresh tokens are not supported; authorize again');
+  // Hash keys for spent tokens are retained until the family expires, so replay
+  // can revoke the grant even when the token presented is several rotations old.
+  private activeRefresh(familyId: string, digest: string, clientId: string): RefreshFamily | undefined {
+    const family = this.store.get<RefreshFamily>('refresh-family', familyId);
+    if (!family || family.clientId !== clientId || family.resource !== this.config.resource ||
+        family.identity.guildId !== this.config.discordGuildId) return undefined;
+    if (family.active === digest) return family;
+    this.store.delete('refresh-family', familyId);
+    return undefined;
   }
 
-  issueAccess(clientId: string, principal: Principal): OAuthTokens {
+  async exchangeRefreshToken(client: OAuthClientInformationFull, refreshToken: string, scopes?: string[], resource?: URL): Promise<OAuthTokens> {
+    if (resource && resource.href !== this.config.resource) throw new InvalidTargetError('Resource mismatch');
+    if (scopes && (scopes.length !== 1 || scopes[0] !== SCOPE)) throw new InvalidScopeError('Only mars.read is supported');
+    const digest = hash(refreshToken);
+    const familyId = this.store.get<string>('refresh-token', digest);
+    const invalid = () => new InvalidGrantError('Invalid or expired refresh token');
+    if (!familyId) throw invalid();
+    const family = this.store.transaction(() => this.activeRefresh(familyId, digest, client.client_id));
+    if (!family) throw invalid();
+
+    const member = await fetchGuildMember(this.fetchDiscord, this.config, family.identity.subject).catch(() => {
+      throw new ServerError('Could not check Discord membership');
+    });
+    const roles = member && communityRoles(this.config.roleMap, member.roles);
+    const membershipAt = now();
+
+    const tokens = this.store.transaction(() => {
+      // Another refresh or revocation can win while the Discord request is in flight.
+      const current = this.activeRefresh(familyId, digest, client.client_id);
+      if (!current) return undefined;
+      // The default "member" role alone does not qualify for renewal.
+      if (!roles || roles.length < 2) {
+        this.store.delete('refresh-family', familyId);
+        return undefined;
+      }
+      const nextToken = secret();
+      current.active = hash(nextToken);
+      const access = this.issueAccess(client.client_id, { ...current.identity, roles, membershipAt }, familyId, current.expiresAt);
+      this.store.put('refresh-family', familyId, current, current.expiresAt);
+      this.store.put('refresh-token', current.active, familyId, current.expiresAt);
+      return { ...access, refresh_token: nextToken };
+    });
+    if (!tokens) throw invalid();
+    return tokens;
+  }
+
+  issueAccess(clientId: string, principal: Principal, refreshFamily?: string, authorizationExpiresAt = Infinity): OAuthTokens {
     const time = now();
-    const expiresAt = principal.membershipAt + Math.min(this.config.sessionTtl, 900);
+    const expiresAt = Math.min(principal.membershipAt + Math.min(this.config.sessionTtl, 900), authorizationExpiresAt);
     if (principal.guildId !== this.config.discordGuildId || !Number.isSafeInteger(expiresAt) ||
         expiresAt <= time || principal.membershipAt > time) throw new InvalidGrantError('Membership authorization has expired');
     const token = secret();
-    const access: StoredAccess = { clientId, resource: this.config.resource, scopes: [SCOPE], principal, expiresAt };
+    const access: StoredAccess = { clientId, resource: this.config.resource, scopes: [SCOPE], principal, expiresAt, refreshFamily };
     this.store.put('access', hash(token), access, expiresAt);
     return { access_token: token, token_type: 'Bearer', expires_in: expiresAt - time, scope: SCOPE };
   }
@@ -133,7 +195,10 @@ export class MarsAuthProvider implements OAuthServerProvider {
     }
     const entry = this.store.get<StoredAccess>('access', digest);
     if (!entry || entry.principal.guildId !== this.config.discordGuildId ||
-        entry.resource !== this.config.resource || entry.expiresAt <= now()) throw new InvalidTokenError('Invalid or expired access token');
+        entry.resource !== this.config.resource || entry.expiresAt <= now() ||
+        (entry.refreshFamily && !this.store.get<RefreshFamily>('refresh-family', entry.refreshFamily))) {
+      throw new InvalidTokenError('Invalid or expired access token');
+    }
     return { token, clientId: entry.clientId, scopes: entry.scopes, expiresAt: entry.expiresAt,
       resource: new URL(entry.resource), extra: { ...entry.principal } };
   }
@@ -142,8 +207,13 @@ export class MarsAuthProvider implements OAuthServerProvider {
 
   async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     this.store.transaction(() => {
-      const entry = this.store.get<StoredAccess>('access', hash(request.token));
-      if (entry?.clientId === client.client_id) this.revokeAccess(request.token);
+      const digest = hash(request.token);
+      const entry = this.store.get<StoredAccess>('access', digest);
+      if (entry?.clientId === client.client_id) this.store.delete('access', digest);
+      const familyId = this.store.get<string>('refresh-token', digest);
+      if (familyId && this.store.get<RefreshFamily>('refresh-family', familyId)?.clientId === client.client_id) {
+        this.store.delete('refresh-family', familyId);
+      }
     });
   }
 }

@@ -26,9 +26,9 @@ In the [Discord Developer Portal](https://discord.com/developers/applications), 
 - Local: `http://localhost:4400/auth/discord/callback`
 - Hosted: `https://mcp.mars.college/auth/discord/callback`
 
-Configure `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, and `DISCORD_GUILD_ID`. Login requests `identify guilds.members.read`, retrieves the user's identity and target-guild membership, and rejects non-members and memberships still pending Discord screening. Browser sign-in alone does not require a bot token. Credentials are only sent server-to-server to Discord.
+Configure `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, and `DISCORD_GUILD_ID`. Login requests `identify guilds.members.read`, retrieves the user's identity and target-guild membership, and rejects non-members and memberships still pending Discord screening. For MCP token refresh, install the bot in the guild and configure `DISCORD_BOT_TOKEN`. Credentials are only sent server-to-server to Discord.
 
-Find the client ID/secret under the application's OAuth2 settings. To copy the guild and role IDs, enable Discord **User Settings → Advanced → Developer Mode**; right-click the server for **Copy Server ID**, and use **Server Settings → Roles** to copy the chosen role's ID. Create/assign a temporary test role if desired. Store the secret in your private env file, not chat or Git. The application does not need a bot installation or Administrator permission; creating/assigning a server role may require a role manager.
+Find the client ID/secret under the application's OAuth2 settings. To copy the guild and role IDs, enable Discord **User Settings → Advanced → Developer Mode**; right-click the server for **Copy Server ID**, and use **Server Settings → Roles** to copy the chosen role's ID. Create/assign a temporary test role if desired. Store the secret in your private env file, not chat or Git. The bot does not need Administrator permission; creating/assigning a server role may require a role manager.
 
 `DISCORD_ROLE_MAP` maps immutable Discord role IDs to community role names:
 
@@ -284,7 +284,8 @@ Point an OAuth-capable Streamable HTTP client at `https://mcp.mars.college/mcp` 
 2. The client discovers this service's authorization endpoints and dynamically registers a public client.
 3. Authorization code + mandatory S256 PKCE opens the browser, identifies the client/return address, and offers Discord login.
 4. After guild/role lookup, the user explicitly approves their account, client, and read permission.
-5. A one-time code returns to the registered redirect. The client exchanges it for a Mars bearer token bound to this `/mcp` resource.
+5. A one-time code returns to the registered redirect. The client exchanges it for an access token and a refresh token, both bound to the client and `/mcp`.
+6. The client trades the refresh token for new credentials without another login. It must save the replacement refresh token and stop using the old one.
 
 Implemented endpoints:
 
@@ -294,13 +295,13 @@ Implemented endpoints:
 | `GET /.well-known/oauth-authorization-server` | Issuer and supported OAuth endpoints |
 | `POST /register` | Dynamic public-client registration (`token_endpoint_auth_method: none`) |
 | `GET, POST /authorize` | Authorization code flow, S256 PKCE, `resource=<PUBLIC_URL>/mcp` |
-| `POST /token` | Form-encoded code exchange; same client, redirect, PKCE verifier, and resource required |
-| `POST /revoke` | Form-encoded token revocation, bound to its registered client |
+| `POST /token` | Form-encoded code exchange (same client, redirect, PKCE verifier, and resource) or `refresh_token` grant (same client and resource) |
+| `POST /revoke` | Form-encoded access or refresh token revocation, bound to its registered client |
 | `GET /auth/discord/callback` | Upstream Discord OAuth callback |
 
 Redirects must be HTTPS or HTTP loopback, with no credentials, fragments, or wildcards. Native loopback clients may change only the registered callback's port, as RFC 8252 requires. The token exchange must match the **actual redirect used for that authorization**, including its port. Public-client registration is not authentication and grants no archive access. Client names are unverified labels, shown together with the return address before consent.
 
-Only authorization-code grants are advertised. Registration can narrow a client's requested grant list to `authorization_code`; refresh tokens and confidential-client authentication are not supported. Clients reauthorize when a session expires. This is an OAuth authorization server, not an OpenID Connect identity provider: there are no ID tokens or UserInfo endpoint.
+Public clients that received access tokens before refresh support was added must authorize once to get a refresh token. Confidential-client authentication is not supported. This is an OAuth authorization server, not an OpenID Connect identity provider: there are no ID tokens or UserInfo endpoint.
 
 ## Agent helper / device login
 
@@ -377,10 +378,10 @@ Enrollment codes are single-use. A successful mint proof cannot be reused: sign 
 ## Credential lifetime and storage
 
 - Opaque Mars **user** access tokens expire at most `AUTH_SESSION_TTL` seconds after the live Discord membership check (default 900, range 60–900). Consent delay cannot extend that deadline.
-- User session roles change on the next login and no later than the current session's expiry. Discord does not push revocations to this service.
-- `/revoke` or helper `logout` immediately revokes that Mars credential. Other independently authorized sessions are unaffected. If the server cannot be reached, deleting local credentials alone does not revoke them remotely.
-- Discord access/refresh tokens are never persisted or returned to clients. Mars bearer tokens, enrollment and authorization codes, device secrets, browser secrets, and upstream OAuth state are stored by hash, not raw credential value.
-- A private SQLite database persists client registrations, pending authorizations, hashed sessions, agent public keys and registration audit fields, and rate counters across restarts. Expired short-lived state is cleaned on startup/writes; audit entries are retained. Losing this database invalidates all registrations and sessions.
+- OAuth refresh tokens rotate on each use and expire at `AUTH_REFRESH_TTL` seconds after the original code exchange (default 30 days). Each refresh checks Discord again and requires at least one mapped role in addition to the default `member` role. Device-helper and browser sessions do not refresh.
+- `/revoke` with a refresh token, or reuse of a rotated refresh token, invalidates that entire authorization, including its access tokens. Revoking an access token directly revokes just that token. If the server cannot be reached, deleting local credentials alone does not revoke them remotely.
+- Discord access/refresh tokens are never persisted or returned to clients. Mars access and refresh tokens, enrollment and authorization codes, device secrets, browser secrets, and upstream OAuth state are stored by hash, not raw credential value.
+- A private SQLite database persists client registrations, pending authorizations, hashed sessions, agent public keys and registration audit fields, and rate counters across restarts. Expired state is cleaned on startup/writes; audit entries are retained. Losing this database invalidates all registrations and sessions.
 - The native default is `~/.local/state/mars-mcp/auth.sqlite` (respects `XDG_STATE_HOME`). `AUTH_DATABASE_PATH` can override it. Use a dedicated 0700 parent directory; the database is 0600.
 - Authorization responses are non-cacheable. Browser flows use HttpOnly/SameSite cookies, CSRF validation, single-use state, explicit consent, and restrictive CSP. Never enable query-string access logging for `/auth/discord/callback`: Discord returns a short-lived code in that URL. Do not log Authorization headers or request bodies.
 

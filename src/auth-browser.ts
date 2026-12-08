@@ -3,7 +3,7 @@ import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { AuthConfig, AuthorizationCode, LoginFlow } from './auth-types.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
-import { discordConfigured } from './auth-config.js';
+import { DEFAULT_REFRESH_TTL, discordConfigured } from './auth-config.js';
 import { authHeaders, authRateLimit, escapeHtml, htmlPage } from './auth-http.js';
 import { filesDenied, filesReturnPath } from './files-web.js';
 import { setWebSession } from './auth-web-session.js';
@@ -228,7 +228,12 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
     const flow = boundFlow(store, req, id);
     if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) { res.status(403).json({ error: 'access_denied' }); return; }
-    htmlPage(res, 'Approve Mars access', `<dl>${requestRows(flow)}<div><dt>Discord account</dt><dd>${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</dd></div><div><dt>Community roles</dt><dd>${flow.principal.roles.map(escapeHtml).join(', ')}</dd></div></dl><p>Permission: read Mars resources allowed by your roles. Session lasts at most ${config.sessionTtl} seconds from the membership check.</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button class="primary" name="decision" value="approve">Approve</button><button class="secondary" name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
+    const ttl = flow.kind === 'oauth' ? config.refreshTtl ?? DEFAULT_REFRESH_TTL : config.sessionTtl;
+    const days = ttl / 86400;
+    const duration = Number.isInteger(days) ? `${days} ${days === 1 ? 'day' : 'days'}` : `${ttl} seconds`;
+    const expiry = flow.kind === 'oauth' ? `This client can renew access without another login for ${duration}.`
+      : `This session lasts at most ${duration} from the membership check.`;
+    htmlPage(res, 'Approve Mars access', `<dl>${requestRows(flow)}<div><dt>Discord account</dt><dd>${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</dd></div><div><dt>Community roles</dt><dd>${flow.principal.roles.map(escapeHtml).join(', ')}</dd></div></dl><p>Permission: read Mars resources allowed by your roles. ${expiry}</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button class="primary" name="decision" value="approve">Approve</button><button class="secondary" name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
   });
 
   router.post('/approve', authRateLimit(store, 'approve', 20), (req, res) => {

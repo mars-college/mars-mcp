@@ -7,7 +7,7 @@ import { authRateLimit } from './auth-http.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, Principal } from './auth-types.js';
 import type { AgentRecord } from './agent-store.js';
-import { communityRoles, DISCORD_API, DiscordMember } from './discord-membership.js';
+import { communityRoles, fetchGuildMember } from './discord-membership.js';
 
 const ENROLL_TTL = 600;
 const TOKEN_TTL = 300;
@@ -199,19 +199,8 @@ export class AgentAuth {
 
   private async fetchMembership(id: string): Promise<Membership | null> {
     try {
-      const token = this.config.discordBotToken;
-      if (!token) throw new Error('Missing Discord bot token');
-      const response = await this.fetchDiscord(`${DISCORD_API}/guilds/${encodeURIComponent(this.config.discordGuildId)}/members/${encodeURIComponent(id)}`, {
-        headers: { Authorization: `Bot ${token}`, 'User-Agent': 'DiscordBot (https://github.com/mars-college/mars-mcp, 0.1.0)' },
-        redirect: 'error', signal: AbortSignal.timeout(5000),
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        if (response.status === 404) return null;
-        throw new Error('Discord membership lookup failed');
-      }
-      const member = DiscordMember.parse(await response.json());
-      return member.pending ? null : { roles: communityRoles(this.config.roleMap, member.roles), checkedAt: Date.now() };
+      const member = await fetchGuildMember(this.fetchDiscord, this.config, id);
+      return member && { roles: communityRoles(this.config.roleMap, member.roles), checkedAt: Date.now() };
     } catch {
       throw new AgentError(503, 'discord_unavailable', 'Could not check the owner’s Discord membership.');
     }

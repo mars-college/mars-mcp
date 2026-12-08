@@ -2,6 +2,9 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AuthConfig } from './auth-types.js';
 import { z } from 'zod';
+import { now } from './auth-store.js';
+
+export const DEFAULT_REFRESH_TTL = 30 * 24 * 60 * 60;
 
 const ServicePrincipals = z.array(z.object({
   name: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/),
@@ -32,6 +35,10 @@ export function loadAuthConfig(publicUrl: string): AuthConfig {
   if (!Number.isInteger(ttl) || ttl < 60 || ttl > 900) {
     throw new Error('AUTH_SESSION_TTL must be 60..900 seconds');
   }
+  const refreshTtl = Number(process.env.AUTH_REFRESH_TTL || DEFAULT_REFRESH_TTL);
+  if (!Number.isSafeInteger(refreshTtl) || refreshTtl < 1 || !Number.isSafeInteger(now() + refreshTtl)) {
+    throw new Error('AUTH_REFRESH_TTL must be a positive integer in seconds');
+  }
   return {
     issuer: url.origin,
     resource: new URL('/mcp', url).href,
@@ -43,6 +50,7 @@ export function loadAuthConfig(publicUrl: string): AuthConfig {
     roleMap: roleMap as Record<string, string>,
     servicePrincipals: ServicePrincipals.parse(JSON.parse(process.env.MARS_SERVICE_PRINCIPALS || '[]')),
     sessionTtl: ttl,
+    refreshTtl,
   };
 }
 

@@ -17,6 +17,7 @@ export interface AuthConfig {
   discordBotToken?: string;
   roleMap: Record<string, string>;
   sessionTtl: number;
+  refreshTtl?: number;
   servicePrincipals?: { name: string; tokenSha256: string; roles: string[] }[];
 }
 
@@ -61,6 +62,7 @@ export interface StoredAccess {
   scopes: string[];
   principal: Principal;
   expiresAt: number;
+  refreshFamily?: string;
 }
 
 export type RegisteredClient = OAuthClientInformationFull;
