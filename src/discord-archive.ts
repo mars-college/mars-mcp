@@ -5,6 +5,7 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { DiscordId, DiscordRest, DiscordRestError, type DiscordMessage } from './discord-rest.js';
+import { DiscordDigestStore } from './discord-digest-store.js';
 
 interface ArchiveOptions {
   path: string;
@@ -67,6 +68,8 @@ export class DiscordArchive {
   private readonly stop = new AbortController();
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
+  private digestScope?: Map<string, string>;
+  private digestEnabled = false;
 
   constructor(private readonly options: ArchiveOptions) {
     this.rest = new DiscordRest(options.guildId, options.token, {
@@ -122,6 +125,19 @@ export class DiscordArchive {
     }
   }
 
+  createDigestStore(): DiscordDigestStore {
+    this.digestEnabled = true;
+    return new DiscordDigestStore(this.db);
+  }
+
+  digestChannels(): ReadonlyMap<string, string> | undefined {
+    return this.digestScope;
+  }
+
+  async digestMemberChannels(subject: string): Promise<ReadonlyMap<string, string>> {
+    return this.visibleChannels(subject);
+  }
+
   start(): void {
     if (this.timer || this.running || this.stop.signal.aborted) return;
     const tick = async () => {
@@ -148,7 +164,12 @@ export class DiscordArchive {
   private async sync(): Promise<void> {
     const signal = this.stop.signal;
     signal.throwIfAborted();
-    const channels = await this.rest.botChannels(signal);
+    const channels = await this.rest.botChannels(signal).catch(error => {
+      this.digestScope = undefined;
+      throw error;
+    });
+    const digestScope = this.digestEnabled ? new Map(await this.rest.serviceChannels()) : undefined;
+    if (this.digestScope) this.digestScope = digestScope;
     this.db.prepare('DELETE FROM messages WHERE channel NOT IN (SELECT value FROM json_each(?))')
       .run(JSON.stringify([...channels.keys()]));
     let failed = false;
@@ -158,9 +179,11 @@ export class DiscordArchive {
         signal.throwIfAborted();
         if (error instanceof DiscordRestError && (error.status === 403 || error.status === 404)) {
           this.db.prepare('DELETE FROM messages WHERE channel = ?').run(id);
+          digestScope?.delete(id);
         } else failed = true;
       }
     }
+    this.digestScope = digestScope;
     if (failed) throw new Error('Discord archive could not refresh every channel');
   }
 

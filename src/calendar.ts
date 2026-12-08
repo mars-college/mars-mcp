@@ -88,7 +88,10 @@ export interface CalendarEvent {
   description?: string;
 }
 
-export type Calendar = (range: CalendarRange) => Promise<{ timezone: string; truncated: boolean; events: CalendarEvent[] }>;
+export interface Calendar {
+  (range: CalendarRange): Promise<{ timezone: string; truncated: boolean; events: CalendarEvent[] }>;
+  invalidate(): void;
+}
 
 export function createCalendar(url: string | undefined, fetchFeed = fetch, clock = Date.now): Calendar {
   let endpoint: URL;
@@ -101,9 +104,12 @@ export function createCalendar(url: string | undefined, fetchFeed = fetch, clock
 
   let cached: { events: VEvent[]; until: number } | undefined;
   let loading: Promise<VEvent[]> | undefined;
+  let generation = 0;
   async function load(): Promise<VEvent[]> {
     if (cached && clock() < cached.until) return cached.events;
-    return loading ??= (async () => {
+    if (loading) return loading;
+    const started = generation;
+    const pending = loading = (async () => {
       const response = await fetchFeed(endpoint, {
         headers: { Accept: 'text/calendar' }, redirect: 'error', signal: AbortSignal.timeout(10_000),
       });
@@ -117,12 +123,13 @@ export function createCalendar(url: string | undefined, fetchFeed = fetch, clock
       const parsed = await ical.async.parseICS(normalized);
       if (parsed.vcalendar?.type !== 'VCALENDAR') throw new Error('Invalid calendar feed');
       const events = Object.values(parsed).filter((event): event is VEvent => event?.type === 'VEVENT');
-      cached = { events, until: clock() + FEED_TTL };
+      if (started === generation) cached = { events, until: clock() + FEED_TTL };
       return events;
-    })().finally(() => { loading = undefined; });
+    })().finally(() => { if (loading === pending) loading = undefined; });
+    return pending;
   }
 
-  return async range => {
+  const calendar: Calendar = async range => {
     const events: Array<CalendarEvent & { ms: number }> = [];
     for (const event of await load()) {
       if (!(event.start instanceof Date) || event.status === 'CANCELLED') continue;
@@ -147,4 +154,10 @@ export function createCalendar(url: string | undefined, fetchFeed = fetch, clock
     return { timezone: TIME_ZONE, truncated: events.length > MAX_EVENTS,
       events: events.slice(0, MAX_EVENTS).map(({ ms: _ms, ...event }) => event) };
   };
+  calendar.invalidate = () => {
+    generation++;
+    cached = undefined;
+    loading = undefined;
+  };
+  return calendar;
 }

@@ -13,6 +13,7 @@ import { hash, now } from '../src/auth-store.js';
 import type { AuthConfig } from '../src/auth-types.js';
 import { calendarRange, calendarToday, createCalendar } from '../src/calendar.js';
 import { DiscordArchive, discordArchiveEnvironment } from '../src/discord-archive.js';
+import { DiscordDigest, discordDigestEnvironment } from '../src/discord-digest.js';
 import { createPeopleNames } from '../src/people-names.js';
 import { loadMarsResources } from '../src/resources.js';
 
@@ -36,9 +37,9 @@ async function runningMcp(t: TestContext, options: Parameters<typeof createApp>[
   await once(server, 'listening');
   const address = server.address();
   assert(address && typeof address !== 'string');
-  return async (subject: string, service = false) => {
+  return async (subject: string, service = false, roles = ['member']) => {
     const token = service ? subject : provider.issueAccess('fixture-client', {
-      subject, guildId: GUILD, username: 'fixture-user', roles: ['member'], membershipAt: now(),
+      subject, guildId: GUILD, username: 'fixture-user', roles, membershipAt: now(),
     }).access_token;
     const client = new Client({ name: 'fixture', version: '1.0.0' });
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), {
@@ -204,6 +205,91 @@ test('calendar catalog and tools share role gating and redact the secret URL and
   assert.deepEqual(JSON.parse(String(item.text)), result);
   assert(!JSON.stringify([listing, today, native]).includes('secret-fixture'));
   assert.equal(requests, 2);
+});
+
+test('calendar writes validate input, follow the Apps Script response as GET, and invalidate ICS only on success', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mars-calendar-write-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'resources.json');
+  writeFileSync(path, JSON.stringify({ resources: [{ uri: 'mars://example/schedule', name: 'Fixture', description: 'Fixture',
+    kind: 'calendar', icsUrlEnv: 'FIXTURE_CALENDAR', allowRoles: ['mars-2027'] }] }));
+  const exec = 'https://script.google.com/macros/s/example/exec';
+  const body = 'https://script.googleusercontent.com/macros/echo?fixture=body';
+  const success = { ok: true, eventId: 'event-1', htmlLink: 'https://calendar.google.com/calendar/event?eid=fixture' };
+  const requester = { requester_discord_id: '100000000000000001', requester_name: 'Sample Person' };
+  const event = { title: 'Workshop', start: '2025-03-02T10:00:00-08:00', end: '2025-03-02T11:00:00-08:00',
+    location: 'Main hall', description: 'Hands-on workshop' };
+  const posted: unknown[] = [];
+  let feedReads = 0, responseReads = 0, response: object = success, redirect = body;
+  let ics = feed;
+  const connect = await runningMcp(t, {
+    resourceCatalogPath: path, resourceRoot: dir,
+    calendarEnv: { FIXTURE_CALENDAR: fixtureUrl, MARS_CALENDAR_WRITE_URL: exec, MARS_CALENDAR_WRITE_KEY: 'fixture-key' },
+    fetchCalendar: async () => { feedReads++; return new Response(ics); },
+    fetchCalendarWrite: async (input, init) => {
+      if (String(input) === exec) {
+        assert.equal(init?.method, 'POST');
+        assert.equal(init?.redirect, 'manual');
+        posted.push(JSON.parse(String(init.body)));
+        return new Response(null, { status: 302, headers: { Location: redirect } });
+      }
+      assert.equal(String(input), body);
+      assert.equal(init?.method, 'GET');
+      assert.equal(init?.body, undefined);
+      responseReads++;
+      return Response.json(response);
+    },
+  });
+  const cohort = await connect('fixture-cohort', true);
+  const organizer = await connect('fixture-organizer', true);
+  const spoof = await connect('100000000000000002', false, ['mars-2027']);
+  const outsider = await connect('no-calendar', true);
+  const create = 'calendar_create_event', update = 'calendar_update_event', cancel = 'calendar_cancel_event';
+  const args = { ...requester, event };
+  assert(!(await outsider.listTools()).tools.some(tool => tool.name === create));
+  assert((await organizer.listTools()).tools.some(tool => tool.name === update));
+  assert((await outsider.callTool({ name: create, arguments: args })).isError);
+  assert.match(JSON.stringify(await spoof.callTool({ name: create, arguments: args })), /must match the signed-in/);
+  const { location: _location, ...noLocation } = event;
+  assert.match(JSON.stringify(await cohort.callTool({ name: create, arguments: { ...requester, event: noLocation } })), /location is required/);
+  assert.match(JSON.stringify(await cohort.callTool({ name: create, arguments: { ...requester, event: { ...event, description: ' ' } } })), /description is required/);
+  assert.match(JSON.stringify(await cohort.callTool({ name: create, arguments: { ...requester, event: { ...event, end: event.start } } })), /end must be after start/);
+  assert.equal(posted.length, 0);
+
+  const events = () => cohort.callTool({ name: 'calendar_events', arguments: { from: '2025-03-02', to: '2025-03-03' } });
+  assert.match(JSON.stringify(await events()), /Weekly meeting/);
+  ics = feed.replace('Weekly meeting', 'Updated calendar');
+  const created = await cohort.callTool({ name: create, arguments: args });
+  assert(!created.isError, JSON.stringify(created));
+  assert.deepEqual(created.structuredContent, success);
+  assert.match(JSON.stringify(await events()), /Updated calendar/);
+  assert.equal(feedReads, 2);
+  const event_id = success.eventId;
+  response = { ok: false, error: 'not_owner' };
+  const changed = { location: 'Side hall' };
+  const denied = await organizer.callTool({ name: update, arguments: { ...requester, event_id, event: changed } });
+  assert(denied.isError);
+  assert.match(JSON.stringify(denied), /Only the requester can edit or cancel/);
+  await events();
+  assert.equal(feedReads, 2);
+  response = success;
+  assert.deepEqual((await organizer.callTool({ name: update, arguments: { ...requester, event_id, event: changed } })).structuredContent, success);
+  assert.deepEqual((await cohort.callTool({ name: cancel, arguments: { ...requester, event_id } })).structuredContent, success);
+  assert.deepEqual(posted, [
+    { key: 'fixture-key', action: 'createEvent', requester: { discordId: requester.requester_discord_id, name: requester.requester_name }, event },
+    ...['updateEvent', 'updateEvent', 'cancelEvent'].map(action => ({
+      key: 'fixture-key', action, requester: { discordId: requester.requester_discord_id, name: requester.requester_name },
+      eventId: event_id, ...(action === 'updateEvent' ? { event: changed } : {}),
+    })),
+  ]);
+  redirect = 'https://example.test/unexpected-redirect';
+  const unknown = await cohort.callTool({ name: cancel, arguments: { ...requester, event_id } });
+  assert(unknown.isError);
+  assert(!JSON.stringify(unknown).includes(redirect));
+  assert.equal(responseReads, 4);
+
+  const unconfigured = await (await runningMcp(t, {}))('fixture-cohort', true);
+  assert.match(JSON.stringify(await unconfigured.callTool({ name: create, arguments: args })), /Calendar writes are not configured/);
 });
 
 test('Discord REST backfill, poll and ranked MCP search reconcile edits and deletions without exposing hidden channels', async t => {
@@ -438,4 +524,117 @@ test('Discord category scope indexes new channels and their threads without esca
     await empty.poll();
     assert.deepEqual(await empty.search('service:fixture-agent', { query: 'comet', limit: 10 }), []);
   } finally { await empty.close(); }
+});
+
+test('Discord digest keeps a rolling cursor, debounces, gates on model idleness, and preserves source permissions', async t => {
+  let clock = Date.parse('2025-03-04T00:00:00Z');
+  let id = 1000;
+  const message = (channel_id: string, content: string, timestamp = new Date(clock).toISOString()) =>
+    ({ id: String(++id), channel_id, content, timestamp, author: { id: MEMBER, username: 'sample', global_name: 'Sample Display' } });
+  const open = [message(PUBLIC, 'Workshop announced https://example.test/secret-fixture', '2025-03-03T00:00:00Z')];
+  const restricted = [message(ROLE_ONLY, 'Restricted proposal', '2025-03-03T00:00:00Z')];
+  const channel = (id: string, name: string, restricted: boolean) => ({ id, name, type: 0,
+    permission_overwrites: restricted ? [{ id: MEMBER, type: 1, allow: '0', deny: '65536' }] : [] });
+  const fetchRest: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    const base = `/api/v10/guilds/${GUILD}`;
+    if (path === '/api/v10/users/@me') return Response.json({ id: BOT });
+    if (path === base) return Response.json({ owner_id: OWNER });
+    if (path === `${base}/roles`) return Response.json([{ id: GUILD, permissions: '66560' }]);
+    if (path === `${base}/channels`) return Response.json([channel(PUBLIC, 'general', false), channel(ROLE_ONLY, 'restricted', true)]);
+    if (path.startsWith(`${base}/members/`)) return Response.json({ roles: [] });
+    if (path === `/api/v10/channels/${PUBLIC}/messages`) return Response.json(open.toReversed());
+    assert.equal(path, `/api/v10/channels/${ROLE_ONLY}/messages`);
+    return Response.json(restricted);
+  };
+  const settings = discordArchiveEnvironment(GUILD, { DISCORD_BOT_TOKEN: 'fixture-token', MARS_DISCORD_ARCHIVE_PATH: ':memory:',
+    MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([PUBLIC, ROLE_ONLY]) })!;
+  const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
+  const options = discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1' })!;
+  const prompts: string[] = [], paths: string[] = [], logs: string[] = [];
+  let busy = 1;
+  let invalid = false;
+  const fetchModel: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    paths.push(path);
+    if (path === '/metrics') return new Response(`llamacpp:requests_processing ${busy}\nllamacpp:requests_deferred 0\n`);
+    assert.equal(paths.at(-2), '/metrics');
+    assert.equal(path, '/v1/chat/completions');
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.reasoning_effort, 'low');
+    assert(body.max_tokens <= 1290);
+    const prompt = body.messages[1].content as string;
+    prompts.push(prompt);
+    const summaries = prompt.startsWith('[')
+      ? JSON.parse(prompt).map(({ channel }: { channel: string }) => `Summary of ${channel}.`) : ['Cross-channel overview.'];
+    return Response.json({ choices: [{ finish_reason: invalid ? 'length' : 'stop', message: { content: JSON.stringify({ summaries }) } }],
+      usage: { prompt_tokens: 230, completion_tokens: 24 } });
+  };
+  const runtime = { fetchModel, now: () => clock, log: (line: string) => logs.push(line) };
+  const digest = new DiscordDigest(archive, options, runtime);
+  t.after(async () => { await digest.close(); await archive.close(); });
+  await archive.poll();
+  await Promise.all([digest.cycle(), digest.cycle()]);
+  assert.deepEqual(paths, ['/metrics']);
+  busy = 0;
+  invalid = true;
+  await digest.cycle();
+  invalid = false;
+  await digest.cycle(); // Retries the same work when the previous completion was truncated.
+  assert.equal(prompts[1], prompts[0]);
+  assert.match(prompts[1]!, /Sample Display/);
+  assert.doesNotMatch(prompts[1]!, /secret-fixture/);
+  await digest.cycle();
+  assert.match(prompts[2]!, /Summary of general/);
+  assert.doesNotMatch(prompts[2]!, /Workshop announced/);
+  assert(logs.some(line => line.includes('backfill complete channels=2')));
+
+  const connect = await runningMcp(t, { discordArchive: archive, discordDigest: digest });
+  const service = await connect('fixture-cohort', true);
+  const member = await connect(MEMBER, false, ['mars-2027']);
+  const outsider = await connect('fixture-agent', true);
+  const uri = 'mars://discord/digest';
+  assert.deepEqual((await service.listResources()).resources.filter(r => r.uri.startsWith(uri)).map(r => r.uri),
+    [uri, `${uri}/${PUBLIC}`, `${uri}/${ROLE_ONLY}`]);
+  const overall = await service.readResource({ uri });
+  assert.match(JSON.stringify(overall), /Mars 2027 so far/);
+  assert.match(JSON.stringify(await service.callTool({ name: 'discord_digest', arguments: {} })), /Cross-channel overview/);
+  assert.match(JSON.stringify(await member.callTool({ name: 'discord_digest', arguments: { channel: 'general' } })), /Summary of general/);
+  assert((await member.callTool({ name: 'discord_digest', arguments: {} })).isError);
+  assert((await member.callTool({ name: 'read_resource', arguments: { uri: `${uri}/${ROLE_ONLY}` } })).isError);
+  assert(!(await outsider.listTools()).tools.some(tool => tool.name === 'discord_digest'));
+  await assert.rejects(outsider.readResource({ uri }), /Resource not found/);
+
+  open.push(message(PUBLIC, 'New planning date'));
+  await archive.poll();
+  await digest.cycle();
+  assert.equal(prompts.length, 3);
+  clock += 15 * 60_000;
+  await digest.cycle();
+  const batch = JSON.parse(prompts[3]!);
+  assert.equal(batch.length, 1);
+  assert.equal(batch[0].previous, 'Summary of general.');
+  assert.equal(batch[0].messages.length, 1);
+  assert.equal(batch[0].messages[0][2], 'New planning date');
+  await digest.cycle();
+  assert.equal(prompts.length, 5);
+  await digest.cycle();
+  assert.equal(prompts.length, 5);
+  for (let i = 0; i < 12; i++) open.push(message(PUBLIC, `Plan ${i}`));
+  await archive.poll();
+  await digest.cycle();
+  assert.equal(JSON.parse(prompts[5]!)[0].messages.length, 12);
+  await digest.cycle();
+
+  await digest.close();
+  const resumed = new DiscordDigest(archive, options, runtime);
+  t.after(() => resumed.close());
+  await resumed.cycle();
+  assert.equal(prompts.length, 7);
+  open.splice(0, 1);
+  await archive.poll();
+  assert((await service.callTool({ name: 'discord_digest', arguments: {} })).isError, 'a deleted source must hide the stale digest');
+  await resumed.cycle();
+  assert.equal(JSON.parse(prompts[7]!)[0].previous, '');
+  assert.doesNotMatch(prompts[7]!, /Workshop announced/);
 });

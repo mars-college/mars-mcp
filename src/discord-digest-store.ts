@@ -1,0 +1,87 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+export interface DigestSummary {
+  id: string;
+  revision: number;
+  cursor: string;
+  text: string;
+  updated: number;
+}
+
+export interface Candidate { id: string; revision: number; cursor: string; text: string; pending: number; latest: string }
+export interface OverallSource { id: string; revision: number; cursor: string; name: string }
+export interface DigestMessage { id: string; author: string; time: string; content: string }
+interface Overall { text: string; sources: OverallSource[]; updated: number }
+
+const LOW = '0'.repeat(20);
+const READY_COUNT = 12;
+const QUIET_MS = 15 * 60_000;
+
+export class DiscordDigestStore {
+  constructor(private readonly db: DatabaseSync) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS discord_digest_channels (
+        id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0,
+        cursor TEXT NOT NULL DEFAULT '${LOW}', summary TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS discord_digest_overall (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), summary TEXT NOT NULL,
+        sources TEXT NOT NULL, updated INTEGER NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS digest_late_message AFTER INSERT ON messages BEGIN
+        UPDATE discord_digest_channels SET revision=revision+1, cursor='${LOW}', summary='', updated=0
+        WHERE id=new.channel AND new.id <= cursor;
+      END;
+      CREATE TRIGGER IF NOT EXISTS digest_removed_message AFTER DELETE ON messages BEGIN
+        UPDATE discord_digest_channels SET revision=revision+1, cursor='${LOW}', summary='', updated=0 WHERE id=old.channel;
+      END;
+      CREATE TRIGGER IF NOT EXISTS digest_changed_message AFTER UPDATE OF content, author_name ON messages
+      WHEN old.content IS NOT new.content OR old.author_name IS NOT new.author_name BEGIN
+        UPDATE discord_digest_channels SET revision=revision+1, cursor='${LOW}', summary='', updated=0 WHERE id=new.channel;
+      END;
+    `);
+  }
+
+  candidates(channels: ReadonlyMap<string, string>, now: number): Candidate[] {
+    const ids = JSON.stringify([...channels.keys()]);
+    this.db.prepare(`DELETE FROM discord_digest_channels WHERE id NOT IN (SELECT value FROM json_each(?))`).run(ids);
+    this.db.prepare(`INSERT OR IGNORE INTO discord_digest_channels (id)
+      SELECT value FROM json_each(?) WHERE EXISTS (SELECT 1 FROM messages WHERE channel = value)`).run(ids);
+    const rows = this.db.prepare(`SELECT d.id, d.revision, d.cursor, d.summary AS text,
+        (SELECT timestamp FROM messages WHERE channel=d.id AND id>d.cursor ORDER BY id DESC LIMIT 1) AS latest,
+        (SELECT count(*) FROM (SELECT 1 FROM messages WHERE channel=d.id AND id>d.cursor LIMIT ?)) AS pending
+      FROM discord_digest_channels d ORDER BY d.updated, d.id`).all(READY_COUNT) as unknown as Candidate[];
+    return rows.filter(row => row.pending >= READY_COUNT || (row.pending > 0 && now - Date.parse(row.latest) >= QUIET_MS));
+  }
+
+  messages(channel: Candidate, limit: number): DigestMessage[] {
+    return this.db.prepare(`SELECT id, author_name AS author, timestamp AS time, content
+      FROM messages WHERE channel=? AND id>? ORDER BY id LIMIT ?`).all(channel.id, channel.cursor, limit) as unknown as DigestMessage[];
+  }
+
+  saveChannel(channel: Candidate, cursor: string, count: number, text: string, now: number): void {
+    // An archive page may insert a late message into the in-flight prefix.
+    // Never advance past that message unless it was in the model input.
+    this.db.prepare(`UPDATE discord_digest_channels SET cursor=?, summary=?, updated=?
+      WHERE id=? AND revision=? AND cursor=?
+      AND (SELECT count(*) FROM messages WHERE channel=? AND id>? AND id<=?)=?`)
+      .run(cursor, text, now, channel.id, channel.revision, channel.cursor, channel.id, channel.cursor, cursor, count);
+  }
+
+  channels(): DigestSummary[] {
+    return this.db.prepare(`SELECT id, revision, cursor, summary AS text, updated
+      FROM discord_digest_channels WHERE summary <> '' ORDER BY id`).all() as unknown as DigestSummary[];
+  }
+
+  overall(): Overall | undefined {
+    const row = this.db.prepare('SELECT summary AS text, sources, updated FROM discord_digest_overall').get();
+    if (!row) return;
+    return { text: row.text as string, updated: row.updated as number, sources: JSON.parse(row.sources as string) };
+  }
+
+  saveOverall(sources: OverallSource[], text: string, now: number) {
+    this.db.prepare(`INSERT INTO discord_digest_overall VALUES (1, ?, ?, ?)
+      ON CONFLICT(singleton) DO UPDATE SET summary=excluded.summary, sources=excluded.sources, updated=excluded.updated`)
+      .run(text, JSON.stringify(sources), now);
+  }
+}

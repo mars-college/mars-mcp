@@ -18,6 +18,8 @@ import { DiscordArchive, registerDiscordSearch } from './discord-archive.js';
 import { AgentAuth, agentProtocolRouter } from './agent-auth.js';
 import { agentsWebRouter } from './agents-web.js';
 import { createPeopleNames, registerPeopleNames } from './people-names.js';
+import { createCalendarWriter, registerCalendarWrites } from './calendar-write.js';
+import { registerDiscordDigest, type DiscordDigest } from './discord-digest.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -27,12 +29,20 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
   discordArchive?: DiscordArchive;
   peopleNamesEnv?: NodeJS.ProcessEnv;
+  fetchCalendarWrite?: typeof fetch;
+  discordDigest?: DiscordDigest;
 } = {}) {
   const catalog = loadMarsResources(options);
+  const writeCalendar = createCalendarWriter(options.calendarEnv ?? {}, () => {
+    for (const resource of catalog) resource.calendar?.invalidate();
+  }, options.fetchCalendarWrite);
   const peopleNames = createPeopleNames(options.peopleNamesEnv ?? {});
   const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
   if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
     throw new Error('The mars://files/ resource namespace is reserved for shared files');
+  }
+  if (options.discordDigest && catalog.some(resource => /^mars:\/\/discord\/digest(?:\/|$)/.test(resource.metadata.uri))) {
+    throw new Error('The mars://discord/digest resource namespace is reserved for Discord digests');
   }
   const store = new AuthStore(config.databasePath);
   const agents = new AgentAuth(store, config, options.fetchDiscord);
@@ -98,10 +108,12 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
     const server = new McpServer({ name: SERVICE, version: VERSION }, { capabilities: { tools: {} } });
     registerMarsTools(server);
-    registerMarsResources(server, req.auth!, catalog, files);
+    registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
     if (files) registerFileTools(server, req.auth!, files);
     registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options });
     if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
+    registerCalendarWrites(server, req.auth!, writeCalendar);
+    if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
     registerPeopleNames(server, req.auth!, peopleNames);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.

@@ -217,6 +217,14 @@ Add a calendar entry to the private catalog's `resources` array:
 
 Discovery and both tools respect each entry's `allowRoles`. Successful feeds are cached for 60 seconds. Missing or invalid feed URL configuration fails startup. Embedders supply the named environment values via `createApp(config, { calendarEnv, … })`.
 
+### Let Chiba write events
+
+Set `MARS_CALENDAR_WRITE_URL` to the Apps Script deployment's HTTPS `/exec` URL without a query string, and `MARS_CALENDAR_WRITE_KEY` to its shared key. Deploy the script as the calendar operator with access to write the same calendar the ICS feed reads. If either value is missing, the tools report that calendar writes are not configured. A successful write clears the MCP's ICS caches; Google may take longer to refresh its feed.
+
+The `mars-2027` and `organizer` roles can use `calendar_create_event`, `calendar_update_event`, and `calendar_cancel_event`. All three take `requester_discord_id` and `requester_name`. For member-authenticated callers the ID must match the signed-in Discord account or registered agent owner. A service principal such as Chiba must supply the authenticated requester's ID and display name from the Discord interaction, not from the message body.
+
+Create takes an `event` with `title`, `start`, `end`, `location`, and `description`. Start and end must be ISO 8601 timestamps with offsets, and end must be later than start. Update takes the returned `event_id` and a patch `event` containing the fields to change; cancel takes `event_id`. The Apps Script enforces that only the original requester can update or cancel a Chiba-created event. If the write cannot be confirmed, check the calendar before retrying.
+
 ## Archive and search Discord
 
 Set `MARS_DISCORD_ARCHIVE_PATH` to enable the indexer on a private persistent volume. Use a mode-`0700` directory or a private mode-`0750` directory shared with a trusted group; the database is mode `0600`. Run one MCP process per archive and use a separate database for each guild. Use `DISCORD_BOT_TOKEN` for a bot installed in the `DISCORD_GUILD_ID` server. The bot needs **View Channel** and **Read Message History** in each indexed channel, plus **Message Content Intent** enabled in the Discord Developer Portal so Discord returns message text. It does not need Administrator, Manage Messages, or a second gateway connection.
@@ -235,6 +243,16 @@ The indexer backfills eligible channels the bot can read, then polls newest-firs
 `discord_recent {channels,since,before,limit?}` lists newest messages without requiring a text match. Specify 1–20 channel ID strings, an inclusive `since` and exclusive `before` as ISO timestamps with offsets. `limit` defaults to 50 (maximum 100); `truncated` means more visible messages matched the window.
 
 For Discord members and their registered agents, both tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Private threads additionally require verified thread membership or **Manage Threads**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals can read explicitly public channels and all bot-readable channels and threads (including bot-readable private threads) in included categories. The category filter and exclusions still apply to explicitly public channels. Only include categories whose bot-readable content may be shared with every configured service principal. The bot token and SQLite database are private operator data.
+
+### Enable the rolling Discord digest
+
+Set `MARS_DISCORD_DIGEST=1` with the Discord archive enabled. Keep `MARS_DISCORD_DIGEST_MODEL_URL` on loopback (default `http://127.0.0.1:8080`), enable llama.cpp's `/metrics`, and set `MARS_DISCORD_DIGEST_MODEL_KEY_FILE` to a private bearer file if the model requires authentication. The title defaults to `Mars 2027 so far` and can be set with `MARS_DISCORD_DIGEST_TITLE`. Summaries and message cursors live in the archive database; no second index or remote model is needed.
+
+`discord_digest {channel?}` reads the overall digest or one exact channel name or ID. The same Markdown is available at `mars://discord/digest` and `mars://discord/digest/<channel-id>`. Callers need the `mars-2027` or `organizer` role as well as Discord archive access. The overall resource is withheld unless the caller can read every source channel; per-channel resources remain available individually.
+
+Only changed channels are queued: 12 new messages or 15 minutes since the newest unsummarized message. Each channel batch adds new messages to its previous summary and advances its cursor only on a successful result. Edits, deletions and out-of-order archive inserts invalidate the affected summary and any overall digest based on it. The worker builds the overall digest from channel summaries only when its sources change.
+
+The worker checks every 30 seconds when quiet and checks processing and queued-request counters immediately before each completion. It backs off for 30 seconds if either counter is nonzero, or 60 seconds on a request failure. Initial backfill uses the same limits: one call at a time, a three-second pause between calls, up to five channels or 15,000 input bytes per channel batch, up to 16,000 input bytes for an overall summary, bounded completions, and low reasoning effort. An interactive request can still arrive after the idle check; this worker never uses more than one model slot. Service logs record prompt tokens, completion tokens, and elapsed milliseconds, not Discord content.
 
 ## Look up preferred names
 

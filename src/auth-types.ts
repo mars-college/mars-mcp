@@ -1,4 +1,11 @@
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
+
+export function isServicePrincipal(principal: AuthInfo): boolean {
+  const extra = principal.extra;
+  return typeof extra?.serviceName === 'string' ||
+    (typeof extra?.subject === 'string' && extra.subject.startsWith('service:'));
+}
 
 export interface AuthConfig {
   issuer: string;
