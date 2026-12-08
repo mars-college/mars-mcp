@@ -4,9 +4,11 @@
 
 1. Host a public HTTPS **Streamable HTTP MCP** endpoint. Implement `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`. Return all tools in one page. See [`scripts/extension-echo.mjs`](scripts/extension-echo.mjs) for a small server you can run with `node scripts/extension-echo.mjs`.
 2. Sign in to Mars MCP with Discord and call `extension_submit` with `{ "slug": "weather", "name": "Weather", "description": "Find a local forecast.", "url": "https://weather.example.org/mcp" }`. Use 1–22 lowercase letters, digits, or hyphens for the slug, starting with a letter or digit.
-3. Check `/extensions` or `extensions_list`. Once approved, reconnect or refresh tools in your MCP client to see names like `ext_weather__forecast`.
+3. Check `/extensions` or `extensions_list`. After approval, tools such as `ext_weather__forecast` appear in clients that listen for tool updates. Refresh tools manually if your client doesn't support updates.
 
 To replace your submission, send `extension_submit` again with the same slug. The replacement goes through review before it is callable.
+
+Mars sends MCP `notifications/tools/list_changed` on the authenticated standalone `GET /mcp` SSE stream. Clients re-list tools after a notification. Reconnecting the stream also triggers a refresh to cover changes while disconnected.
 
 Mars runs no extension code. It only proxies the reviewed tools, not the upstream server's resources, prompts, instructions, server-initiated requests, or tasks. Tools are labeled `[Community]` in their descriptions and annotation titles and carry `_meta["mars/community"] = true`. The published JSON Schemas are the upstream schemas; the upstream tool validates its own arguments. Community tool arguments and results go to or come from the external host. Do not send secrets or private data to a tool you don't trust.
 

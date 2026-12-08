@@ -46,6 +46,7 @@ interface Runtime {
   reviewer?: Pick<ExtensionReviewer, 'review'>;
   clock?: () => number;
   log?: (line: string) => void;
+  catalogChanged?: () => void;
 }
 export class ExtensionError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
@@ -120,6 +121,7 @@ export class Extensions {
   private readonly reviewer?: Pick<ExtensionReviewer, 'review'>;
   private readonly clock: () => number;
   private readonly log: (line: string) => void;
+  private readonly catalogChanged?: () => void;
   private readonly signingKey;
   private readonly subjectKey: Buffer;
   readonly jwks;
@@ -135,6 +137,7 @@ export class Extensions {
     this.reviewer = runtime.reviewer ?? (options.model ? new ExtensionReviewer(options.model) : undefined);
     this.clock = runtime.clock ?? Date.now;
     this.log = runtime.log ?? console.log;
+    this.catalogChanged = runtime.catalogChanged;
     const key = store.transaction(() => {
       const current = store.get<{ privateKey: string; subjectKey: string }>('extension-signing', 'v1');
       if (current) return current;
@@ -196,10 +199,11 @@ export class Extensions {
         state: 'queued', tier: this.tier(actor.roles), enabled: previous?.enabled ?? true,
         revision: (previous?.revision ?? 0) + 1, dueAt: this.clock() };
       this.db.put(submission);
-      return submission;
+      return { submission, withdrawn: previous?.state === 'approved' && previous.enabled };
     });
-    this.audit(entry, entry.revision === 1 ? 'submitted' : 'resubmitted', actor);
-    return entry;
+    if (entry.withdrawn) this.catalogChanged?.();
+    this.audit(entry.submission, entry.submission.revision === 1 ? 'submitted' : 'resubmitted', actor);
+    return entry.submission;
   }
 
   list(actor: ExtensionActor): ExtensionEntry[] {
@@ -224,6 +228,7 @@ export class Extensions {
     entry.dueAt = this.clock();
     this.db.put(entry);
     this.audit(entry, action, actor);
+    this.catalogChanged?.();
   }
 
   start(): void {
@@ -266,6 +271,7 @@ export class Extensions {
   }
 
   private drift(entry: StoredExtension): void {
+    const withdrawn = entry.state === 'approved' && entry.enabled;
     entry.state = 'queued';
     entry.tier = this.tier(entry.roles);
     entry.report = entry.tools = entry.fingerprint = undefined;
@@ -274,6 +280,7 @@ export class Extensions {
     entry.dueAt = this.clock();
     this.db.put(entry);
     this.audit(entry, 'definitions_changed');
+    if (withdrawn) this.catalogChanged?.();
   }
 
   private async refresh(entry: StoredExtension): Promise<void> {
@@ -325,6 +332,7 @@ export class Extensions {
     entry.revision++;
     this.db.put(entry);
     this.audit(entry, `review_${entry.state}`);
+    if (entry.state === 'approved' && entry.enabled) this.catalogChanged?.();
   }
 
   published(): Tool[] {

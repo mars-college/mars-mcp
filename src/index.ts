@@ -15,7 +15,7 @@ const discordArchive = archiveOptions ? new DiscordArchive(archiveOptions) : und
 const digestOptions = discordDigestEnvironment(process.env);
 if (digestOptions && !discordArchive) throw new Error('Discord digest requires MARS_DISCORD_ARCHIVE_PATH');
 const discordDigest = digestOptions && discordArchive ? new DiscordDigest(discordArchive, digestOptions) : undefined;
-const { app, store, extensions } = createApp(config, {
+const { app, store, extensions, toolChanges } = createApp(config, {
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
@@ -50,6 +50,7 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[mars-mcp] ${signal} received, shutting down`);
+    toolChanges?.close();
     const closingExtensions = extensions?.close();
     server.close(async () => {
       await closingExtensions;

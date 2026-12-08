@@ -3,6 +3,9 @@ import { createPublicKey, verify } from 'node:crypto';
 import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import express, { type Express } from 'express';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
 import { hash, now } from '../src/auth-store.js';
 
@@ -43,13 +46,13 @@ async function fixture(t: TestContext, tier: 'open' | 'agent' | 'human', roleTie
   const issuer = 'http://127.0.0.1:4400';
   const guildId = '123';
   const fakeService = 'first-party-fixture-service';
-  const { app, extensions, provider, store } = createApp({ issuer, resource: `${issuer}/mcp`, databasePath: ':memory:',
+  const { app, extensions, provider, store, toolChanges } = createApp({ issuer, resource: `${issuer}/mcp`, databasePath: ':memory:',
     discordGuildId: guildId, discordClientId: '12', discordClientSecret: 'test', sessionTtl: 900, roleMap: {},
     servicePrincipals: [{ name: 'fixture', tokenSha256: hash(fakeService), roles: ['member', 'organizer'] }],
   }, { extensionsEnv: { MARS_EXTENSIONS_TIER: tier, MARS_EXTENSIONS_LOOPBACK_URLS: JSON.stringify([url]),
     MARS_EXTENSIONS_MODEL_URL: modelUrl, MARS_EXTENSIONS_CALLS_PER_MINUTE: '2', MARS_EXTENSIONS_ROLE_TIERS: roleTiers } });
   assert.ok(extensions);
-  t.after(async () => { await extensions.close(); store.close(); });
+  t.after(async () => { toolChanges?.close(); await extensions.close(); store.close(); });
   const origin = await listen(t, app);
   function oauth(subject: string, roles: string[]) {
     return provider.issueAccess('test-client', { subject, guildId, username: 'synthetic', membershipAt: now(), roles }).access_token;
@@ -159,4 +162,64 @@ test('agent rejects and remains fail-closed on a malformed review; role override
   await f.extensions.cycle();
   assert.equal(f.extensions.list(member)[0]?.state, 'queued');
   assert.deepEqual(f.extensions.published(), []);
+});
+
+test('connected MCP clients refresh community tools after approval, disable, and enable', { timeout: 8_000 }, async t => {
+  const f = await fixture(t, 'human');
+  const endpoint = new URL('/mcp', f.origin);
+  assert.equal((await fetch(endpoint, { headers: { Accept: 'text/event-stream' } })).status, 401);
+  assert.equal((await fetch(endpoint, { headers: { Authorization: `Bearer ${f.fakeService}`, Accept: 'text/event-stream' } })).status, 405);
+  assert.equal((await fetch(endpoint, { headers: { Authorization: `Bearer ${f.member}`, Accept: 'application/json' } })).status, 406);
+
+  async function connect(token: string) {
+    const client = new Client({ name: 'test-notifications', version: '1' });
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    let notify: (() => void) | undefined;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+      const receiver = notify;
+      notify = undefined;
+      receiver?.();
+    });
+    const changed = () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      notify = resolve;
+      return promise;
+    };
+    t.after(() => client.close());
+    const opened = changed();
+    await client.connect(transport);
+    assert.equal(transport.sessionId, undefined);
+    assert.equal(client.getServerCapabilities()?.tools?.listChanged, true);
+    await opened;
+    return { client, changed };
+  }
+  const [member, organizer] = await Promise.all([connect(f.member), connect(f.organizer)]);
+  const hasEcho = async (client: Client) => (await client.listTools()).tools.some(tool => tool.name === 'ext_demo__echo');
+  assert.equal(await hasEcho(member.client), false);
+  await member.client.callTool({ name: 'extension_submit', arguments: f.submission });
+  await f.extensions.cycle();
+  assert.equal(await hasEcho(member.client), false);
+
+  const approver = { subject: '200', roles: ['member', 'organizer'] };
+  let entry = f.extensions.list(approver)[0]!;
+  assert.equal(entry.state, 'pending');
+  const approvedEvents = Promise.all([member.changed(), organizer.changed()]);
+  const response = await organizer.client.callTool({ name: 'extension_review',
+    arguments: { slug: entry.slug, revision: entry.revision, decision: 'approve' } });
+  assert.notEqual(response.isError, true);
+  await approvedEvents;
+  assert.equal(await hasEcho(member.client), true);
+  assert.equal(await hasEcho(organizer.client), true);
+  const echo = await member.client.callTool({ name: 'ext_demo__echo', arguments: { text: 'mars' } });
+  assert.deepEqual(echo.structuredContent, { echoed: { text: 'mars' } });
+
+  for (const action of ['disable', 'enable'] as const) {
+    entry = f.extensions.list(approver)[0]!;
+    const changes = Promise.all([member.changed(), organizer.changed()]);
+    f.extensions.change(approver, entry.slug, entry.revision, action);
+    await changes;
+    assert.equal(await hasEcho(member.client), action === 'enable');
+  }
 });

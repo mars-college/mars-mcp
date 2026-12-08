@@ -24,6 +24,7 @@ import { characterAvatars } from './character-avatars.js';
 import { Extensions, extensionsEnvironment } from './extensions.js';
 import { extensionsTransport } from './extensions-mcp.js';
 import { extensionsWebRouter } from './extensions-web.js';
+import { McpToolChanges } from './mcp-tool-changes.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -53,7 +54,10 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   }
   const extensionOptions = extensionsEnvironment(options.extensionsEnv ?? {});
   const store = new AuthStore(config.databasePath);
-  const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions) : undefined;
+  const toolChanges = options.extensionsEnv?.MARS_EXTENSIONS_TIER ? new McpToolChanges() : undefined;
+  const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions, {
+    catalogChanged: () => toolChanges?.changed(),
+  }) : undefined;
   const agents = new AgentAuth(store, config, options.fetchDiscord);
   const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
@@ -149,7 +153,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0',
       error: { code: -32000, message: 'Method not allowed: server runs stateless' }, id: null });
   };
-  app.get('/mcp', bearer, methodNotAllowed);
+  app.get('/mcp', bearer, toolChanges ? (req, res) => { toolChanges.listen(req, res); } : methodNotAllowed);
   app.delete('/mcp', bearer, methodNotAllowed);
 
   app.use((_req, res) => {
@@ -170,5 +174,5 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     }, id: null });
   };
   app.use(errors);
-  return { app, store, provider, extensions };
+  return { app, store, provider, extensions, toolChanges };
 }
