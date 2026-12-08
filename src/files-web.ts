@@ -15,7 +15,7 @@ export function filesReturnPath(value: unknown): string {
   return match?.[1] && validFileName(match[1]) ? value : '/files';
 }
 export function filesDenied(res: Response, role: string): void {
-  htmlPage(res, 'Mars files', `<p>You need the <strong>${escapeHtml(role)}</strong> role in the Mars Discord.</p><p><a href="/auth/files">Sign in again</a></p>`, 403, undefined, true);
+  htmlPage(res, 'Mars files', `<p>You need the <strong>${escapeHtml(role)}</strong> role in the Mars Discord.</p><p><a class="button" href="/auth/files">Sign in again</a></p>`, 403);
 }
 
 function csvTable(text: string): string {
@@ -36,7 +36,7 @@ export function filesRouter(store: AuthStore, config: AuthConfig, files: SharedF
     const session = getWebSession(req, store, config, 'files');
     if (!session) {
       const path = encodeURIComponent(filesReturnPath(`/files${req.path}`));
-      htmlPage(res, 'Mars files', `<p><a href="/auth/files?return=${path}">Sign in with Discord</a></p>`);
+      htmlPage(res, 'Mars files', `<p><a class="button" href="/auth/files?return=${path}">Sign in with Discord</a></p>`);
       return;
     }
     if (!session.principal.roles.includes(files.role)) { filesDenied(res, files.role); return; }

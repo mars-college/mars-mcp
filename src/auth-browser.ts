@@ -37,10 +37,14 @@ function boundFlow(store: AuthStore, req: Request, flowId: unknown): LoginFlow |
   return flow?.browserHash === hash(cookie(req)) ? flow : undefined;
 }
 
+// The client name and return address come from the client, not from Mars.
+function requestRows(flow: LoginFlow): string {
+  if (flow.kind === 'device') return `<div><dt>Agent code</dt><dd><strong>${escapeHtml(flow.userCode || '')}</strong></dd></div>`;
+  return `<div><dt>Client</dt><dd><strong>${escapeHtml(flow.clientName)}</strong><span class="tag">Unverified</span></dd></div><div><dt>Return address</dt><dd><code>${escapeHtml(flow.redirectUri || '')}</code></dd></div>`;
+}
+
 function connectPage(res: Response, flow: LoginFlow, flowId: string, browser: string): void {
-  const label = flow.kind === 'device' ? `Agent code: <strong>${escapeHtml(flow.userCode || '')}</strong>`
-    : `Client: <strong>${escapeHtml(flow.clientName)}</strong><br>Return address: ${escapeHtml(flow.redirectUri || '')}`;
-  htmlPage(res, 'Connect your Discord account', `<p>${label}</p><p>This client requests read access to Mars resources on your behalf. It cannot gain more access than your community roles permit.</p><p>Continue only if you started this request. Client names are supplied by clients, not verified identities.</p><form method="post" action="/auth/discord"><input type="hidden" name="flow" value="${flowId}"><input type="hidden" name="csrf" value="${hash(`${browser}:${flowId}:discord`)}"><button>Continue with Discord</button></form>`, 200, 'https://discord.com');
+  htmlPage(res, 'Connect your Discord account', `<dl>${requestRows(flow)}</dl><p>This client requests read access to Mars resources on your behalf. It cannot gain more access than your community roles permit.</p><p>Continue only if you started this request. Client names are supplied by clients, not verified identities.</p><form method="post" action="/auth/discord"><input type="hidden" name="flow" value="${flowId}"><input type="hidden" name="csrf" value="${hash(`${browser}:${flowId}:discord`)}"><button>Continue with Discord</button></form>`, 200, 'https://discord.com');
 }
 
 function deny(res: Response, flow: LoginFlow): void {
@@ -116,7 +120,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
   router.get('/verify', authRateLimit(store, 'verify-form', 30), (_req, res) => {
     const browser = secret();
     setCookie(res, config, browser);
-    htmlPage(res, 'Authorize your Mars agent', `<p>Enter the code displayed by your own agent. Never enter a code sent by somebody else.</p><form method="post" action="/auth/verify"><label for="user_code">Agent code</label> <input id="user_code" name="user_code" required maxlength="9" autocomplete="off"><input type="hidden" name="csrf" value="${hash(`${browser}::verify`)}"><button>Continue</button></form>`);
+    htmlPage(res, 'Authorize your Mars agent', `<p>Enter the code displayed by your own agent. Never enter a code sent by somebody else.</p><form method="post" action="/auth/verify"><label for="user_code">Agent code</label><input id="user_code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false"><input type="hidden" name="csrf" value="${hash(`${browser}::verify`)}"><button>Continue</button></form>`);
   });
 
   router.post('/verify', authRateLimit(store, 'verify', 20), (req, res) => {
@@ -211,7 +215,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
         filesDenied(res, filesRole);
       } else {
         const message = notMember ? '<p>Join the Discord server and complete membership screening to continue.</p>' : '';
-        htmlPage(res, 'Could not sign in with Discord', `${message}<p><a href="/auth/${flow.kind}">Try again</a></p>`, 403, undefined, true);
+        htmlPage(res, 'Could not sign in with Discord', `${message}<p><a class="button" href="/auth/${flow.kind}">Try again</a></p>`, 403);
       }
       return;
     }
@@ -224,9 +228,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
     const flow = boundFlow(store, req, id);
     if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) { res.status(403).json({ error: 'access_denied' }); return; }
-    const who = flow.kind === 'device' ? `Agent code: <strong>${escapeHtml(flow.userCode || '')}</strong>`
-      : `Client: <strong>${escapeHtml(flow.clientName)}</strong><br>Return address: ${escapeHtml(flow.redirectUri || '')}`;
-    htmlPage(res, 'Approve Mars access', `<p>${who}</p><p>Discord account: ${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</p><p>Community roles: ${flow.principal.roles.map(escapeHtml).join(', ')}</p><p>Permission: read Mars resources allowed by your roles. Session lasts at most ${config.sessionTtl} seconds from the membership check.</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button name="decision" value="approve">Approve</button> <button name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
+    htmlPage(res, 'Approve Mars access', `<dl>${requestRows(flow)}<div><dt>Discord account</dt><dd>${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</dd></div><div><dt>Community roles</dt><dd>${flow.principal.roles.map(escapeHtml).join(', ')}</dd></div></dl><p>Permission: read Mars resources allowed by your roles. Session lasts at most ${config.sessionTtl} seconds from the membership check.</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button class="primary" name="decision" value="approve">Approve</button><button class="secondary" name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
   });
 
   router.post('/approve', authRateLimit(store, 'approve', 20), (req, res) => {

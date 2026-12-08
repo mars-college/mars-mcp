@@ -84,7 +84,7 @@ function render(res: Response, principal: Principal, token: string, config: Auth
 function credentialPage(res: Response, name: string, credential: 'keypair' | 'pat', secretValue: string, expiresAt: number): void {
   const what = credential === 'keypair' ? 'Enrollment code' : 'Personal access token';
   const next = credential === 'keypair' ? 'Give the code to your agent to enroll its key pair.' : 'Use it as a bearer token for Mars MCP.';
-  htmlPage(res, what, `<p><strong>${escapeHtml(name)}</strong> · Expires ${date(expiresAt)}.</p><p><code id="agent-credential">${escapeHtml(secretValue)}</code></p><p>Copy it now; it’s shown once. ${next}</p><p><a href="/agents">Back to agents</a></p>`, 201, undefined, true);
+  htmlPage(res, what, `<p><strong>${escapeHtml(name)}</strong> · Expires ${date(expiresAt)}.</p><p><code id="agent-credential">${escapeHtml(secretValue)}</code></p><p>Copy it now; it’s shown once. ${next}</p><p><a href="/agents">Back to agents</a></p>`, 201);
 }
 
 export function agentsWebRouter(store: AuthStore, config: AuthConfig, agents: AgentAuth): express.Router {
@@ -100,7 +100,7 @@ export function agentsWebRouter(store: AuthStore, config: AuthConfig, agents: Ag
   });
   const session = (req: Request, res: Response) => {
     const found = getWebSession(req, store, config, 'agents');
-    if (!found) htmlPage(res, TITLE, '<p><a href="/auth/agents">Sign in with Discord</a></p>', req.method === 'POST' ? 403 : 200);
+    if (!found) htmlPage(res, TITLE, '<p><a class="button" href="/auth/agents">Sign in with Discord</a></p>', req.method === 'POST' ? 403 : 200);
     return found;
   };
 
