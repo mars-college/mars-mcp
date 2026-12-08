@@ -56,8 +56,12 @@ async function download(value: string): Promise<Buffer> {
       });
     },
   };
-  const [response] = await once(get(url, options), 'response')
+  const request = get(url, options);
+  let activeResponse: IncomingMessage | undefined;
+  request.on('error', error => activeResponse?.destroy(error));
+  const [response] = await once(request, 'response')
     .catch(() => { throw new Error('Could not download the avatar from that URL'); }) as [IncomingMessage];
+  activeResponse = response;
   try {
     if (response.statusCode !== 200) throw new Error('Use a direct public HTTPS image URL');
     const chunks: Buffer[] = [];
