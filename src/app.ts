@@ -25,7 +25,7 @@ import { Extensions, extensionsEnvironment } from './extensions.js';
 import { extensionsTransport } from './extensions-mcp.js';
 import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
-import { createDocsPublisher, registerDocsPublisher } from './docs-publish.js';
+import { createDriveTools, registerDriveTools } from './drive-tools.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -39,8 +39,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   discordDigest?: DiscordDigest;
   avatarDir?: string;
   extensionsEnv?: NodeJS.ProcessEnv;
-  docsPublishFolder?: string;
-  docsPublishDiscordChannel?: string;
+  driveFolder?: string;
 } = {}) {
   const catalog = loadMarsResources(options);
   const writeCalendar = createCalendarWriter(options.calendarEnv ?? {}, () => {
@@ -57,8 +56,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   }
   const extensionOptions = extensionsEnvironment(options.extensionsEnv ?? {});
   const store = new AuthStore(config.databasePath);
-  const publisher = createDocsPublisher({ folder: options.docsPublishFolder, key: options.googleServiceAccountJson,
-    discordChannel: options.docsPublishDiscordChannel, fetchGoogle: options.fetchGoogle, fetchDiscord: options.fetchDiscord }, config, store);
+  const drive = createDriveTools({ folder: options.driveFolder, key: options.googleServiceAccountJson, fetchGoogle: options.fetchGoogle }, store);
   const toolChanges = options.extensionsEnv?.MARS_EXTENSIONS_TIER ? new McpToolChanges() : undefined;
   const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions, {
     catalogChanged: () => toolChanges?.changed(),
@@ -136,7 +134,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
     if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
     registerCalendarWrites(server, req.auth!, writeCalendar);
-    registerDocsPublisher(server, req.auth!, publisher);
+    registerDriveTools(server, req.auth!, drive);
     if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
     registerPeopleNames(server, req.auth!, peopleNames);
     const transport = extensions

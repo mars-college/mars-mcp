@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 
-export const DiscordId = z.string().regex(/^[1-9]\d{0,19}$/).refine(id => BigInt(id) < (1n << 64n));
+export const DiscordId = z.string().regex(/^[1-9]\d{0,19}$/).pipe(z.string().refine(id => BigInt(id) < (1n << 64n)));
 const permissions = z.string().regex(/^\d+$/).transform(BigInt);
 const roles = z.array(z.object({ id: DiscordId, permissions }));
 const channels = z.array(z.object({ id: DiscordId, name: z.string(), type: z.number(), parent_id: DiscordId.nullish(),
