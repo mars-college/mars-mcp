@@ -3,7 +3,6 @@ import { z } from 'zod';
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const DRIVE_URL = 'https://www.googleapis.com/drive/v3/files';
-const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 const REQUEST_TIMEOUT_MS = 5_000;
 const CACHE_TTL_MS = 60_000;
 const TRUNCATION_NOTE = '\n[Truncated at 64 KiB]\n';
@@ -30,7 +29,7 @@ function jwtPart(value: object): string {
   return Buffer.from(JSON.stringify(value)).toString('base64url');
 }
 
-async function readBounded(response: Response, limit: number, truncate = false): Promise<string> {
+export async function readGoogleBounded(response: Response, limit: number, truncate = false): Promise<string> {
   if (!response.ok) {
     void response.body?.cancel().catch(() => {});
     throw new Error('Google request failed');
@@ -57,8 +56,8 @@ async function readBounded(response: Response, limit: number, truncate = false):
   } finally { reader.releaseLock(); }
 }
 
-export function createGoogleDrive(json: string | undefined, maxResourceBytes: number, fetchGoogle: typeof fetch = fetch): GoogleDrive {
-  if (!json) throw new Error('MARS_GOOGLE_SERVICE_ACCOUNT_JSON is required for Google Drive resources');
+export function googleDriveRequest(json: string | undefined, scope: 'drive' | 'drive.readonly', fetchGoogle = fetch) {
+  if (!json) throw new Error(`MARS_GOOGLE_SERVICE_ACCOUNT_JSON is required for Google Drive ${scope === 'drive' ? 'publishing' : 'resources'}`);
   let email: string;
   let key: KeyObject;
   try {
@@ -80,11 +79,11 @@ export function createGoogleDrive(json: string | undefined, maxResourceBytes: nu
     const now = Date.now();
     const iat = Math.floor(now / 1000);
     const claims = `${jwtPart({ alg: 'RS256', typ: 'JWT' })}.${jwtPart({ iss: email,
-      scope: DRIVE_SCOPE, aud: TOKEN_URL, iat, exp: iat + 3600 })}`;
+      scope: `https://www.googleapis.com/auth/${scope}`, aud: TOKEN_URL, iat, exp: iat + 3600 })}`;
     const signature = sign('RSA-SHA256', Buffer.from(claims), key).toString('base64url');
     const body = new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion: `${claims}.${signature}` });
-    const raw = await readBounded(await request(TOKEN_URL, { method: 'POST', body }), 16_384);
+    const raw = await readGoogleBounded(await request(TOKEN_URL, { method: 'POST', body }), 16_384);
     const token = Token.parse(JSON.parse(raw));
     cachedToken = { accessToken: token.access_token, expiresAt: now + (token.expires_in - 30) * 1000 };
     return cachedToken.accessToken;
@@ -94,6 +93,20 @@ export function createGoogleDrive(json: string | undefined, maxResourceBytes: nu
     if (cachedToken && Date.now() < cachedToken.expiresAt) return Promise.resolve(cachedToken.accessToken);
     return pendingToken ??= exchangeToken().finally(() => { pendingToken = undefined; });
   }
+
+  return async (url: URL, init?: RequestInit) => {
+    const token = await accessToken();
+    const headers = new Headers(init?.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    const response = await request(url, { ...init, headers });
+    // Clear only the token used by this request.
+    if (response.status === 401 && cachedToken?.accessToken === token) cachedToken = undefined;
+    return response;
+  };
+}
+
+export function createGoogleDrive(json: string | undefined, maxResourceBytes: number, fetchGoogle = fetch): GoogleDrive {
+  const request = googleDriveRequest(json, 'drive.readonly', fetchGoogle);
 
   return ({ fileId, kind }: Source) => {
     const webViewLink = kind === 'sheet' ? `https://docs.google.com/spreadsheets/d/${fileId}/edit`
@@ -111,11 +124,8 @@ export function createGoogleDrive(json: string | undefined, maxResourceBytes: nu
       } else {
         url.searchParams.set('mimeType', mimeType);
       }
-      const token = await accessToken();
-      const response = await request(url, { headers: { Authorization: `Bearer ${token}` } });
-      // Do not keep using a revoked token. Clear only the token used by this request.
-      if (response.status === 401 && cachedToken?.accessToken === token) cachedToken = undefined;
-      const raw = await readBounded(response, maxResourceBytes, kind !== 'file');
+      const response = await request(url);
+      const raw = await readGoogleBounded(response, maxResourceBytes, kind !== 'file');
       const text = kind === 'file' ? JSON.stringify({ ...Metadata.parse(JSON.parse(raw)), webViewLink }) : raw;
       if (Buffer.byteLength(text) > maxResourceBytes) throw new Error('Google resource exceeds size limit');
       cached = { text, expiresAt: Date.now() + CACHE_TTL_MS };

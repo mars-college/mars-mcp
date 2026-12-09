@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AgentStore } from './agent-store.js';
 import { ExtensionStore } from './extension-store.js';
+import { DocsPublishStore } from './docs-publish-store.js';
 
 export const now = (): number => Math.floor(Date.now() / 1000);
 export const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -74,6 +75,7 @@ export class AuthStore {
   }
 
   extensionStore(): ExtensionStore { return new ExtensionStore(this.db); }
+  docsPublishStore(): DocsPublishStore { return new DocsPublishStore(this.db); }
 
   close(): void { this.db.close(); }
 }

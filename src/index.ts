@@ -19,6 +19,8 @@ const { app, store, extensions, toolChanges } = createApp(config, {
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
+  docsPublishFolder: process.env.MARS_DOCS_PUBLISH_FOLDER_ID?.trim() || undefined,
+  docsPublishDiscordChannel: process.env.MARS_DOCS_PUBLISH_DISCORD_CHANNEL_ID?.trim() || undefined,
   calendarEnv: process.env,
   discordArchive,
   discordDigest,
