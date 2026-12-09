@@ -4,6 +4,7 @@ import { googleDriveRequest, readGoogleBounded } from './google-drive.js';
 
 const DRIVE = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const IMPORT_TIMEOUT_MS = 25_000; // Native-format conversion can take longer than a metadata request.
 const FOLDER = 'application/vnd.google-apps.folder';
 export const DriveId = z.string().max(256).regex(/^[A-Za-z0-9_-]+$/);
 const formats = {
@@ -130,6 +131,7 @@ export function driveFolder(folder: string, key: string | undefined, fetchGoogle
         + `\r\n--${boundary}\r\nContent-Type: ${source}; charset=UTF-8\r\n\r\n${data}\r\n--${boundary}--\r\n`;
       const file = await json(remoteFile, `${UPLOAD}/files${id ? `/${id}` : ''}`, { fields: fileFields, uploadType: 'multipart' }, {
         method: id ? 'PATCH' : 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body,
+        signal: AbortSignal.timeout(IMPORT_TIMEOUT_MS),
       });
       return verify(file, drive, name, kind, id);
     },

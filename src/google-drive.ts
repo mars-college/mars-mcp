@@ -70,7 +70,7 @@ export function googleDriveRequest(json: string | undefined, scope: 'drive' | 'd
   }
 
   function request(url: string | URL, init?: RequestInit) {
-    return fetchGoogle(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    return fetchGoogle(url, { ...init, redirect: 'error', signal: init?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   }
 
   let cachedToken: { accessToken: string; expiresAt: number } | undefined;
