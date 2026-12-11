@@ -662,3 +662,113 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   assert.equal(JSON.parse(prompts[8]!)[0].previous, '');
   assert.doesNotMatch(prompts[8]!, /Workshop announced/);
 });
+
+test('Discord change feed pages in order, carries edits and deletions, respects visibility, and migrates old archives', async t => {
+  const VIEW = 1n << 10n, HISTORY = 1n << 16n, BOTH = VIEW | HISTORY;
+  const botRole = '402';
+  const channelList = [{ id: PUBLIC, name: 'general', type: 0, permission_overwrites: [] as object[] },
+    { id: HIDDEN, name: 'private', type: 0, permission_overwrites: [
+      { id: GUILD, type: 0, allow: '0', deny: String(VIEW) }, { id: botRole, type: 0, allow: String(VIEW), deny: '0' }] }];
+  const message = (id: number, channel_id: string, content: string) => ({ id: String(id), channel_id, content,
+    timestamp: '2025-03-03T00:00:00.000Z', author: { id: '999', username: 'fixture-user', global_name: 'Fixture User' } });
+  const byChannel = new Map<string, ReturnType<typeof message>[]>([
+    [PUBLIC, Array.from({ length: 5 }, (_, i) => message(1000 + i, PUBLIC, `public ${i}`))],
+    [HIDDEN, [message(2000, HIDDEN, 'hidden note')]],
+  ]);
+  const fetchRest: typeof fetch = async input => {
+    const url = new URL(String(input));
+    const base = `/api/v10/guilds/${GUILD}`;
+    if (url.pathname === '/api/v10/users/@me') return Response.json({ id: BOT });
+    if (url.pathname === base) return Response.json({ owner_id: OWNER });
+    if (url.pathname === `${base}/roles`) return Response.json([{ id: GUILD, permissions: String(BOTH) }, { id: botRole, permissions: '0' }]);
+    if (url.pathname === `${base}/channels`) return Response.json(channelList);
+    if (url.pathname === `${base}/members/${BOT}`) return Response.json({ roles: [botRole] });
+    if (url.pathname === `${base}/members/${MEMBER}` || url.pathname === `${base}/members/${OWNER}`) return Response.json({ roles: [] });
+    const match = /^\/api\/v10\/channels\/(\d+)\/messages$/.exec(url.pathname);
+    assert(match);
+    const before = url.searchParams.get('before');
+    return Response.json(byChannel.get(match[1]!)!.filter(item => before === null || BigInt(item.id) < BigInt(before))
+      .sort((a, b) => Number(BigInt(b.id) - BigInt(a.id))).slice(0, 100));
+  };
+
+  const dir = mkdtempSync(join(tmpdir(), 'mars-discord-changes-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'discord.sqlite');
+  // An archive written before the change feed existed: no seq column, no meta table.
+  const legacy = new DatabaseSync(path);
+  legacy.exec(`CREATE TABLE discord_archive (guild TEXT NOT NULL PRIMARY KEY);
+    CREATE TABLE messages (id TEXT NOT NULL UNIQUE, channel TEXT NOT NULL, author_id TEXT NOT NULL,
+      author_name TEXT NOT NULL, timestamp TEXT NOT NULL, content TEXT NOT NULL, links TEXT NOT NULL);
+    INSERT INTO discord_archive VALUES ('${GUILD}');
+    INSERT INTO messages VALUES ('00000000000000001000', '${PUBLIC}', '999', 'Fixture User', '2025-03-03T00:00:00.000Z', 'public 0', '[]');`);
+  legacy.close();
+
+  const settings = discordArchiveEnvironment(GUILD, {
+    MARS_DISCORD_ARCHIVE_PATH: path, DISCORD_BOT_TOKEN: 'fixture-bot-token', MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([PUBLIC]),
+  })!;
+  const archive = new DiscordArchive({ ...settings, fetchRest });
+  t.after(() => archive.close());
+  const migrated = await archive.changes('service:fixture-agent', { limit: 10 });
+  assert(!('resync' in migrated));
+  assert.deepEqual(migrated.changes.map(change => [change.op, change.id]), [['upsert', '1000']]);
+  await archive.poll();
+
+  const connect = await runningMcp(t, { discordArchive: archive });
+  const service = await connect('fixture-agent', true);
+  const member = await connect(MEMBER);
+  const call = async (client: Client, name: string, args: Record<string, unknown> = {}) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert(!result.isError, JSON.stringify(result));
+    return result.structuredContent as Record<string, any>;
+  };
+  const drain = async (client: Client, cursor?: string, limit = 2) => {
+    const changes: Array<Record<string, any>> = [];
+    for (let pages = 0; pages < 20; pages++) {
+      const page = await call(client, 'discord_changes', { ...(cursor ? { cursor } : {}), limit });
+      assert(!page.resync, JSON.stringify(page));
+      changes.push(...page.changes);
+      cursor = page.cursor;
+      if (!page.more) return { changes, cursor: cursor! };
+    }
+    assert.fail('change feed did not finish');
+  };
+
+  const first = await drain(service);
+  // Change order, not message order: the legacy row first, then the backfill (newest first).
+  assert.deepEqual(first.changes.map(change => change.id), ['1000', '1004', '1003', '1002', '1001']);
+  assert(first.changes.every(change => change.op === 'upsert' && change.channel === 'general'
+    && change.url === `https://discord.com/channels/${GUILD}/${PUBLIC}/${change.id}`));
+  assert.deepEqual((await drain(service, first.cursor)).changes, []);
+  assert.deepEqual((await drain(member)).changes.map(change => change.channelId), Array(5).fill(PUBLIC));
+  assert.deepEqual((await call(member, 'discord_changes', { channels: [HIDDEN] })).changes, []);
+  assert.equal((await archive.changes(OWNER, { limit: 10, channels: [HIDDEN] }) as { changes: unknown[] }).changes.length, 1);
+  const channels = (await call(service, 'discord_channels')).channels;
+  assert.deepEqual(channels, [{ id: PUBLIC, name: 'general', messages: 5, newest: '2025-03-03T00:00:00.000Z',
+    url: `https://discord.com/channels/${GUILD}/${PUBLIC}` }]);
+
+  const publicMessages = byChannel.get(PUBLIC)!;
+  publicMessages[0] = message(1000, PUBLIC, 'public 0, edited');
+  publicMessages.splice(2, 1);
+  publicMessages.push(message(1005, PUBLIC, 'public 5'));
+  await archive.poll();
+  const second = await drain(service, first.cursor, 10);
+  // One poll page: upserts newest first, then the purge of what vanished from that page.
+  assert.deepEqual(second.changes.map(change => [change.op, change.id]), [['upsert', '1005'], ['upsert', '1000'], ['delete', '1002']]);
+  assert.equal(second.changes[1]!.content, 'public 0, edited');
+  assert.deepEqual(Object.keys(second.changes[2]!).sort(), ['channelId', 'id', 'op']);
+
+  const stale = await call(service, 'discord_changes', { cursor: 'ffffffffffffffff.1' });
+  assert.equal(stale.resync, true);
+  assert.equal((await call(service, 'discord_changes', { cursor: first.cursor.replace(/\.\d+$/, '.999999') })).resync, true);
+  assert.equal((await service.callTool({ name: 'discord_changes', arguments: { limit: 501 } })).isError, true);
+  archive.pruneTombstones(new Date(Date.now() + 86_400_000));
+  assert.equal((await call(service, 'discord_changes', { cursor: first.cursor })).resync, true);
+  assert.deepEqual((await drain(service, second.cursor)).changes, []);
+
+  await archive.close();
+  const reopened = new DiscordArchive({ ...settings, fetchRest });
+  t.after(() => reopened.close());
+  const resumed = await reopened.changes('service:fixture-agent', { cursor: second.cursor, limit: 10 });
+  assert(!('resync' in resumed));
+  assert.deepEqual(resumed.changes, []);
+});
