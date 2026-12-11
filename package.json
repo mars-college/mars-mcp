@@ -13,7 +13,7 @@
     "dev": "node --experimental-sqlite --import tsx --watch --env-file-if-exists=.env src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --experimental-sqlite --import tsx --test tests/*.test.ts",
-    "test:helper": "python3 tests/helper.test.py",
+    "test:helper": "python3 tests/helper.test.py && python3 tests/discord_client.test.py",
     "smoke": "node --experimental-sqlite scripts/smoke.mjs"
   },
   "dependencies": {
