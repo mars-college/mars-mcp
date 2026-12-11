@@ -110,8 +110,12 @@ def load_credentials(base):
         raise ClientError('Invalid or unsafe saved credentials. Run login again.') from None
 
 
+# Python's default "Python-urllib" agent is refused by some edge proxies (Cloudflare error 1010).
+USER_AGENT = 'mars-mcp-helper/1'
+
+
 def request(base, path, *, method='GET', data=None, token=None, headers=None):
-    outgoing = {'Accept': 'application/json'}
+    outgoing = {'Accept': 'application/json', 'User-Agent': USER_AGENT}
     outgoing.update(headers or {})
     if token:
         outgoing['Authorization'] = 'Bearer ' + token

@@ -143,7 +143,7 @@ def enrollment_code():
 def post(base, action, body, status):
     request = urllib.request.Request(
         f'{base}/agents/{action}', data=json.dumps(body).encode('utf-8'), method='POST',
-        headers={'Accept': 'application/json', 'Content-Type': 'application/json'},
+        headers={'Accept': 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'mars-agent-helper/1'},
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
