@@ -3,10 +3,42 @@ import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { mkdtemp, mkdir, open, rm, stat } from 'node:fs/promises';
+import { BlockList, isIP } from 'node:net';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+
+// Block requests to non-public addresses (SSRF). The avatar and extension
+// fetchers already do this; cuelight_play did not. Keep the same ranges.
+const nonPublic = new BlockList();
+for (const [address, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
+  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3],
+] as const) nonPublic.addSubnet(address, prefix);
+for (const [address, prefix] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]] as const) {
+  nonPublic.addSubnet(address, prefix, 'ipv6');
+}
+const globalV6 = new BlockList();
+globalV6.addSubnet('2000::', 3, 'ipv6');
+function publicAddress(address: string, family: number): boolean {
+  if (family === 4) return !nonPublic.check(address, 'ipv4');
+  return family === 6 && globalV6.check(address, 'ipv6') && !nonPublic.check(address, 'ipv6');
+}
+
+// Reject a URL whose host is a literal internal/link-local IP before handing it
+// to yt-dlp. This closes the direct SSRF (e.g. http://127.0.0.1, http://10.x,
+// http://169.254.169.254). A hostname that *resolves* to an internal address is
+// not covered here: yt-dlp does its own DNS, so a resolve-and-pin layer plus a
+// network egress policy on the importer is the follow-up for DNS-based SSRF.
+function assertPublicVideoUrl(value: string): void {
+  const literal = new URL(value).hostname.replace(/^\[|\]$/g, '');
+  const family = isIP(literal);
+  if (family && !publicAddress(literal, family)) {
+    throw new Error('Video URL must point to a public address');
+  }
+}
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_DURATION = 900;
@@ -80,6 +112,7 @@ async function validateDirectMp4(binary: string, file: string, timeout: number):
 
 export async function videoMedia(url: string, options: VideoOptions, upstream: Request, send: typeof fetch, base?: string, token?: string): Promise<Media> {
   if (!options.ytDlpPath || !options.videoScratchDir) throw new Error('Video importer is not configured');
+  assertPublicVideoUrl(url);
   const deadline = Date.now() + 210000;
   const remaining = () => {
     const ms = deadline - Date.now();

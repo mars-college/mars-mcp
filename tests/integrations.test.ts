@@ -150,6 +150,17 @@ for (const [name, behavior, expected] of [
   await assert.rejects(videoMedia('https://video.invalid/fixture', options, request, fetch), expected);
 });
 
+for (const url of [
+  'http://127.0.0.1:4401/healthz', 'http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data/',
+  'http://192.168.1.1/', 'http://[::1]/', 'http://[fd00::1]/',
+]) test(`video importer rejects non-public address ${url} before the extractor runs`, async t => {
+  const options = await fakeExtractor(t, `console.log(JSON.stringify({duration:30}))`);
+  let requests = 0;
+  const request = async () => { requests += 1; return { items: [], page: {} }; };
+  await assert.rejects(videoMedia(url, options, request, fetch), /Video URL must point to a public address/);
+  assert.equal(requests, 0);
+});
+
 test('video importer rejects oversized downloaded file and cleans scratch', async t => {
   const options = await fakeExtractor(t, `if(a.includes('--dump-single-json'))console.log(JSON.stringify({duration:30}));else {const p=a[a.indexOf('-o')+1];fs.writeFileSync(p,'x');fs.truncateSync(p,257*1024*1024);}`);
   await assert.rejects(videoMedia('https://video.invalid/fixture', options, async () => ({ items: [], page: {} }), fetch), /Video size exceeds/);
