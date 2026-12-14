@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { authRateLimit } from './auth-http.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, Principal } from './auth-types.js';
+import { DEFAULT_SERVICE_AGENT_ROLES, DEFAULT_SERVICE_AGENT_TTL } from './auth-config.js';
 import type { AgentRecord } from './agent-store.js';
 import { communityRoles, fetchGuildMember, hasRequiredRole } from './discord-membership.js';
 
@@ -65,8 +66,26 @@ export class AgentAuth {
 
   constructor(private readonly store: AuthStore, private readonly config: AuthConfig, private readonly fetchDiscord: typeof fetch = fetch) {}
 
+  /** Roles an organizer may assign to a service agent (MARS_SERVICE_AGENT_ROLES). */
+  get serviceRoles(): readonly string[] {
+    return this.config.serviceAgentRoles ?? DEFAULT_SERVICE_AGENT_ROLES;
+  }
+
   list(principal: Principal): AgentRecord[] {
-    return this.store.agents.list(this.config.discordGuildId, principal.subject, organizer(principal));
+    return this.store.agents.list(this.config.discordGuildId, principal.subject, organizer(principal))
+      .map(agent => ({ ...agent, expiresAt: this.expiry(agent) }));
+  }
+
+  // Enrolled key-pair service agents expire serviceAgentTtl after enrollment. Rows enrolled before
+  // expiries existed have none stored, so they count from creation instead.
+  private expiry(agent: AgentRecord): number | null {
+    if (agent.kind !== 'service' || agent.expiresAt !== null) return agent.expiresAt;
+    return agent.createdAt + (this.config.serviceAgentTtl ?? DEFAULT_SERVICE_AGENT_TTL);
+  }
+
+  // Narrowing MARS_SERVICE_AGENT_ROLES also narrows service agents that already exist.
+  private allowedServiceRoles(roles: readonly string[]): string[] {
+    return roles.filter(role => this.serviceRoles.includes(role));
   }
 
   register(principal: Principal, input: z.input<typeof Registration>): { agent: AgentRecord; credential: string; expiresAt: number } {
@@ -75,6 +94,9 @@ export class AgentAuth {
     const { name, kind, credential, roles } = parsed.data;
     if (kind === 'service' && !organizer(principal)) throw new AgentError(403, 'access_denied', 'Only organizers can register service agents.');
     if (kind === 'service' && !roles.length) throw new AgentError(400, 'invalid_roles', 'Enter at least one role.');
+    if (kind === 'service' && roles.some(role => !this.serviceRoles.includes(role))) {
+      throw new AgentError(400, 'invalid_roles', `Service agents may only hold these roles: ${this.serviceRoles.join(', ')}.`);
+    }
     if (kind === 'member' && !this.config.discordBotToken) {
       throw new AgentError(503, 'discord_unavailable', 'Member agent registration is unavailable.');
     }
@@ -113,7 +135,8 @@ export class AgentAuth {
       }
       if (agent.name !== name) throw new AgentError(400, 'invalid_name', 'Name does not match the registration.');
       checkSignature(publicKey, `mars-agent-enroll|v1|${this.config.issuer}|${code}|${publicKey}|${name}|${timestamp}`, signature);
-      this.store.agents.enroll(agent.id, publicKey);
+      this.store.agents.enroll(agent.id, publicKey,
+        agent.kind === 'service' ? now() + (this.config.serviceAgentTtl ?? DEFAULT_SERVICE_AGENT_TTL) : null);
       this.store.delete('agent-enrollment', codeHash);
       return { agentId: agent.id, subject: subject(agent) };
     });
@@ -132,7 +155,7 @@ export class AgentAuth {
     checkReplay();
     const membership = agent.kind === 'member' ? await this.ownerMembership(agent.ownerId) : undefined;
     if (membership === null) throw new AgentError(403, 'owner_not_member', 'The owner is no longer an accepted guild member with a Mars 2027 or organizer role.');
-    const roles = membership?.roles ?? agent.roles;
+    const roles = membership?.roles ?? this.allowedServiceRoles(agent.roles);
     const raw = `${TOKEN_PREFIX}${secret()}`;
     return this.store.transaction(() => {
       const time = now();
@@ -158,7 +181,7 @@ export class AgentAuth {
     const access = this.store.get<AgentAccess>('agent-access', digest);
     const agent = access?.resource === this.config.resource ? this.activeAgent(access.agentId) : undefined;
     if (!access || !agent) throw unauthorized();
-    let roles = access.roles;
+    let roles = agent.kind === 'service' ? this.allowedServiceRoles(access.roles) : access.roles;
     if (agent.credential === 'pat' && agent.kind === 'member') {
       const membership = await this.ownerMembership(agent.ownerId).catch(() => null);
       if (!membership || access.expiresAt <= now() || !this.activeAgent(agent.id)) throw unauthorized();
@@ -177,7 +200,9 @@ export class AgentAuth {
 
   private activeAgent(id: string): AgentRecord | undefined {
     const agent = this.store.agents.get(id);
-    if (agent?.guildId === this.config.discordGuildId && agent.revokedAt === null && (agent.expiresAt === null || agent.expiresAt > now())) return agent;
+    if (!agent || agent.guildId !== this.config.discordGuildId || agent.revokedAt !== null) return undefined;
+    const expiresAt = this.expiry(agent);
+    if (expiresAt === null || expiresAt > now()) return agent;
     return undefined;
   }
 

@@ -1,5 +1,5 @@
 import { createApp } from './app.js';
-import { loadAuthConfig, discordConfigured } from './auth-config.js';
+import { loadAuthConfig, discordConfigured, servicePrincipalWarnings } from './auth-config.js';
 import { DiscordArchive, discordArchiveEnvironment } from './discord-archive.js';
 import { DiscordDigest, discordDigestEnvironment } from './discord-digest.js';
 
@@ -29,6 +29,7 @@ const { app, store, extensions, toolChanges } = createApp(config, {
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
   avatarDir: process.env.MARS_AVATAR_DIR?.trim() || undefined,
 });
+for (const warning of servicePrincipalWarnings(config)) console.warn(`[mars-mcp] ${warning}`);
 if (!discordConfigured(config)) console.warn('[mars-mcp] Discord authentication is not configured; new logins are disabled');
 const server = app.listen(port, host, () => {
   discordArchive?.start();

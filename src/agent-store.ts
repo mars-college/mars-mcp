@@ -59,8 +59,8 @@ export class AgentStore {
         JSON.stringify(agent.roles), agent.createdAt, agent.expiresAt);
   }
 
-  enroll(id: string, key: string): void {
-    this.db.prepare('UPDATE agents SET public_key = ?, expires_at = NULL WHERE id = ?').run(key, id);
+  enroll(id: string, key: string, expiresAt: number | null = null): void {
+    this.db.prepare('UPDATE agents SET public_key = ?, expires_at = ? WHERE id = ?').run(key, expiresAt, id);
   }
 
   revoke(guild: string, owner: string, organizer: boolean, id: string, time: number): boolean {

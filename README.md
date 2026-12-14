@@ -51,12 +51,29 @@ Every accepted guild member gets `member`. Other roles are explicitly mapped; Di
 Prefer [registered service agents](#register-an-agent) for new hosted integrations.
 Legacy env principals remain supported:
 
-`MARS_SERVICE_PRINCIPALS` is a JSON array of `{name, tokenSha256, roles}`. Generate
+`MARS_SERVICE_PRINCIPALS` is a JSON array of `{name, tokenSha256, roles, expiresAt?, previous?}`. Generate
 a cryptographically random bearer outside the checkout and store only its SHA-256
 hex digest in this configuration. The bearer authenticates to `/mcp` as
-`service:<name>` with exactly those roles. It does not expire; remove its entry
-and restart to revoke it. It grants no Discord user identity and cannot call the
+`service:<name>` with exactly those roles. `expiresAt` is a date (`2027-06-30`, meaning the
+end of that UTC day) or an ISO 8601 timestamp with zone; after it the token is refused.
+An entry without `expiresAt` still works but never expires, and startup logs a warning for it
+(also 14 days before an expiry, and once a token has lapsed). Remove an entry and restart to revoke it. It grants no Discord user identity and cannot call the
 puppetmaster tools. Never use a Discord OAuth token as a permanent service token.
+
+#### Rotating service credentials
+
+Rotate each static service token at least every six months, and immediately if it may have leaked.
+`previous` keeps the old token valid for a short overlap so the service (for example the
+`openclaw` principal Chiba uses) never goes dark:
+
+1. Generate a new bearer on the host that runs the service, and its digest:
+   `openssl rand -hex 32 | tr -d '\n' > new.token && sha256sum new.token` (hash the exact bytes sent; keep `new.token` private).
+2. In `MARS_SERVICE_PRINCIPALS`, move the current `tokenSha256` into
+   `"previous": {"tokenSha256": "<old>", "expiresAt": "<about a week from now>"}`, put the new digest in
+   `tokenSha256`, and set `expiresAt` about six months out. Restart mars-mcp; both tokens now work as the same principal.
+3. Give the service its new bearer (for Chiba: OpenClaw's Mars MCP credential; coordinate with its operators) and restart it.
+   Confirm it calls `/mcp` successfully.
+4. Delete `previous` and restart mars-mcp. The old token is refused from now on (and is refused anyway once `previous.expiresAt` passes).
 
 The Cuelight and puppetmaster tools require the `mars-2027` community role. Set `CUELIGHT_URL`
 to the control origin and `CUELIGHT_TOKEN` to a supported operator token scoped
@@ -357,7 +374,7 @@ Open `/agents` and sign in with Discord. The page shows your Mars roles and agen
 
 Member agents inherit their owner's current community roles, including `member`. For member agents, set `DISCORD_BOT_TOKEN` to a bot installed in `DISCORD_GUILD_ID`; it is used to look up individual members via Discord REST. No privileged intent is needed for that lookup. The server never persists the owner's Discord OAuth credentials. Follow the host's existing login and role-map configuration.
 
-An `organizer` can register or revoke a **service agent** with explicitly assigned roles. Service agents keep exactly those roles and do not need their registrant to stay in the guild. Give hosted services only the roles they need. These credentials do not impersonate the Discord user for user-only tools. Dedicated legacy integrations such as the shared-files writer still require their configured service principal.
+An `organizer` can register or revoke a **service agent** with explicitly assigned roles, chosen from `MARS_SERVICE_AGENT_ROLES` (comma-separated community role names; default `member,mars-2027`; `organizer` and `public` are refused). Service agents keep those roles and do not need their registrant to stay in the guild; removing a role from the allowlist removes it from existing service agents at their next mint or use. Give hosted services only the roles they need. Key-pair service agents expire `MARS_SERVICE_AGENT_TTL_DAYS` after enrollment (default 90, range 1–365); to rotate, register a replacement under a new name, enroll it, switch the service over, then revoke the old one. Agents enrolled before expiries existed count from their creation time. These credentials do not impersonate the Discord user for user-only tools. Dedicated legacy integrations such as the shared-files writer still require their configured service principal.
 
 If the agent cannot sign, choose **Personal access token**. It works directly as `Authorization: Bearer <token>` at `/mcp`, is shown once, expires after one hour, and can be revoked from `/agents`. A member PAT checks the owner's current roles when used. Do not use a PAT for unattended long-term operation.
 

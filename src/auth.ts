@@ -184,11 +184,17 @@ export class MarsAuthProvider implements OAuthServerProvider {
 
   async verifyAccessToken(token: string, allowAgents = true): Promise<AuthInfo> {
     const digest = hash(token);
-    const service = this.config.servicePrincipals?.find(value => value.tokenSha256 === digest);
-    // SDK bearer middleware requires a numeric expiry; configured services never time out.
-    if (service) return { token, clientId: `service:${service.name}`, scopes: [SCOPE], expiresAt: Number.MAX_SAFE_INTEGER,
-      resource: new URL(this.config.resource),
-      extra: { subject: `service:${service.name}`, roles: [...service.roles] } };
+    for (const service of this.config.servicePrincipals ?? []) {
+      // During a rotation the previous token stays valid until its own, short expiry.
+      // A service without expiresAt never times out; startup logs a warning for it.
+      const expiresAt = service.tokenSha256 === digest ? service.expiresAt ?? Number.MAX_SAFE_INTEGER
+        : service.previous?.tokenSha256 === digest ? service.previous.expiresAt : undefined;
+      if (expiresAt === undefined) continue;
+      if (expiresAt <= now()) throw new InvalidTokenError('Service token has expired');
+      return { token, clientId: `service:${service.name}`, scopes: [SCOPE], expiresAt,
+        resource: new URL(this.config.resource),
+        extra: { subject: `service:${service.name}`, roles: [...service.roles] } };
+    }
     if (allowAgents) {
       const agent = this.agents.verify(token, digest);
       if (agent) return agent;

@@ -20,7 +20,21 @@ export interface AuthConfig {
   requiredRoles?: string[];
   sessionTtl: number;
   refreshTtl?: number;
-  servicePrincipals?: { name: string; tokenSha256: string; roles: string[] }[];
+  servicePrincipals?: ServicePrincipal[];
+  /** Roles an organizer may give a registered service agent. Defaults to DEFAULT_SERVICE_AGENT_ROLES. */
+  serviceAgentRoles?: string[];
+  /** Lifetime in seconds of an enrolled key-pair service agent. Defaults to DEFAULT_SERVICE_AGENT_TTL. */
+  serviceAgentTtl?: number;
+}
+
+/** A static bearer from MARS_SERVICE_PRINCIPALS. Expiry times are Unix seconds. */
+export interface ServicePrincipal {
+  name: string;
+  tokenSha256: string;
+  roles: string[];
+  expiresAt?: number;
+  /** The token being rotated out: accepted alongside the new one until its own expiry. */
+  previous?: { tokenSha256: string; expiresAt: number };
 }
 
 export interface Principal {

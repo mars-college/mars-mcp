@@ -64,8 +64,8 @@ function memberForm(token: string, enabled: boolean): string {
   return `<form method="post" action="/agents/register"><input type="hidden" name="csrf" value="${csrfFor(token, 'register')}"><input type="hidden" name="kind" value="member"><p>${nameInput('member-name')}</p>${credentialInput()}<p><button>Create member agent</button></p></form>`;
 }
 
-function serviceForm(token: string): string {
-  return `<h2>New service agent</h2><form method="post" action="/agents/register"><input type="hidden" name="csrf" value="${csrfFor(token, 'register')}"><input type="hidden" name="kind" value="service"><p>${nameInput('service-name')}</p><p><label for="service-roles">Roles</label> <input id="service-roles" name="roles" required maxlength="500" autocomplete="off" placeholder="role-one, role-two"> <small>Comma-separated</small></p>${credentialInput()}<p><button>Create service agent</button></p></form>`;
+function serviceForm(token: string, allowed: readonly string[]): string {
+  return `<h2>New service agent</h2><form method="post" action="/agents/register"><input type="hidden" name="csrf" value="${csrfFor(token, 'register')}"><input type="hidden" name="kind" value="service"><p>${nameInput('service-name')}</p><p><label for="service-roles">Roles</label> <input id="service-roles" name="roles" required maxlength="500" autocomplete="off" placeholder="${escapeHtml(allowed.join(', '))}"> <small>Comma-separated. Allowed: ${allowed.map(escapeHtml).join(', ')}</small></p>${credentialInput()}<p>Key-pair service agents expire; register a replacement before then and revoke the old one.</p><p><button>Create service agent</button></p></form>`;
 }
 
 function render(res: Response, principal: Principal, token: string, config: AuthConfig, agents: AgentAuth, notice?: string, code = 200): void {
@@ -77,7 +77,7 @@ function render(res: Response, principal: Principal, token: string, config: Auth
     ? `<article><table><thead><tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Revoked</th><th scope="col"><span hidden>Action</span></th></tr></thead><tbody>${rows}</tbody></table></article>`
     : '<p>No agents yet. Create one below.</p>';
   const roles = principal.roles.length ? principal.roles.map(escapeHtml).join(', ') : 'none';
-  const body = `${notice ? `<p role="alert">${escapeHtml(notice)}</p>` : ''}<p>Signed in as <strong>${escapeHtml(principal.username)}</strong> (${escapeHtml(principal.subject)})<br>Roles when you signed in: ${roles}</p><h2>${organizer ? 'Your agents and service agents' : 'Your agents'}</h2>${table}<h2>New member agent</h2>${memberForm(token, Boolean(config.discordBotToken))}${organizer ? serviceForm(token) : ''}`;
+  const body = `${notice ? `<p role="alert">${escapeHtml(notice)}</p>` : ''}<p>Signed in as <strong>${escapeHtml(principal.username)}</strong> (${escapeHtml(principal.subject)})<br>Roles when you signed in: ${roles}</p><h2>${organizer ? 'Your agents and service agents' : 'Your agents'}</h2>${table}<h2>New member agent</h2>${memberForm(token, Boolean(config.discordBotToken))}${organizer ? serviceForm(token, agents.serviceRoles) : ''}`;
   htmlPage(res, TITLE, body, code, undefined, true);
 }
 

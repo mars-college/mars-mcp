@@ -22,6 +22,7 @@ type Browser = (path: string, fields?: Record<string, string>) => Promise<Respon
 interface Fixture {
   origin: string;
   member: { present: boolean; roles: string[]; botLookups: number };
+  config: AuthConfig;
   browser(): Browser;
   jsonPost(path: string, payload: unknown): Promise<Response>;
   rpc(token: string, method?: string, params?: object): Promise<Response>;
@@ -64,6 +65,7 @@ async function fixture(t: TestContext, { roles = [COHORT, '22'], bot = true }: {
     discordClientId: '1', discordClientSecret: 'fixture-secret', discordGuildId: '3',
     ...(bot ? { discordBotToken: 'fixture-bot-token' } : {}),
     roleMap: { '22': 'demo-reader', '99': 'organizer' }, requiredRoles: [COHORT, 'organizer'], sessionTtl: 900,
+    serviceAgentRoles: ['demo-reader', 'mars-2027'],
     servicePrincipals: [{ name: 'fixture', tokenSha256: createHash('sha256').update(legacyToken).digest('hex'), roles: ['demo-reader'] }],
   };
   const member = { present: true, roles: [...roles], botLookups: 0 };
@@ -119,7 +121,7 @@ async function fixture(t: TestContext, { roles = [COHORT, '22'], bot = true }: {
       Accept: 'application/json, text/event-stream' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
   });
-  return { origin, member, browser, jsonPost, rpc, advance };
+  return { origin, member, config, browser, jsonPost, rpc, advance };
 }
 
 async function expectStatus(request: Promise<Response>, status: number, reason?: string) {
@@ -495,4 +497,41 @@ test('member agents stop working once the owner loses the Mars 2027 role', async
   await expectStatus(f.jsonPost('/agents/token', tokenProof(f.origin, id, key)), 403);
   // A non-cohort member cannot sign in to the agents page either (login expects a 303).
   await assert.rejects(login(f, f.browser()), /403/);
+});
+
+test('service agents are bound to the role allowlist, narrowed live, and expire after the service TTL', async t => {
+  const f = await fixture(t, { roles: ['99'] });
+  const organizer = f.browser();
+  await login(f, organizer);
+  const { csrf } = await agentForm(organizer, 'register');
+  for (const roles of ['organizer', 'demo-reader, organizer', 'mars-2026']) {
+    const refused = await organizer('/agents/register', { csrf: csrf!, name: 'escalating_service', kind: 'service', credential: 'keypair', roles });
+    assert.equal(refused.status, 400, roles);
+    assert.match(await refused.text(), /Service agents may only hold these roles: demo-reader, mars-2027/);
+  }
+  const page = await (await organizer('/agents')).text();
+  assert.match(page, /Allowed: demo-reader, mars-2027/);
+
+  const name = 'expiring_service';
+  const key = agentKey();
+  const id = await enroll(f, enrollProof(f.origin, await register(organizer, name, 'service', 'keypair', 'demo-reader, mars-2027'), name, key));
+  await mint(f, tokenProof(f.origin, id, key), name, ['demo-reader', 'mars-2027']);
+  assert.match(await (await organizer('/agents')).text(), /Expires \d{4}-\d{2}-\d{2}/, 'the page shows the service expiry');
+  const pat = await register(organizer, 'pat_service', 'service', 'pat', 'demo-reader');
+  await assertDemo(f, pat, true);
+
+  // Removing a role from the allowlist removes it from existing service agents at their next use.
+  f.config.serviceAgentRoles = ['mars-2027'];
+  f.advance(1_000); // A fresh timestamp: mint proofs are single-use.
+  await mint(f, tokenProof(f.origin, id, key), name, ['mars-2027']);
+  await assertDemo(f, pat, false);
+  f.config.serviceAgentRoles = ['demo-reader', 'mars-2027'];
+
+  f.advance(89 * 86_400_000);
+  await mint(f, tokenProof(f.origin, id, key), name, ['demo-reader', 'mars-2027']);
+  f.advance(2 * 86_400_000);
+  await expectStatus(f.jsonPost('/agents/token', tokenProof(f.origin, id, key)), 401);
+  const later = f.browser();
+  await login(f, later);
+  assert.match(await (await later('/agents')).text(), /Expired/);
 });
