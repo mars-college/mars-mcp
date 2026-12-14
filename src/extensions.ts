@@ -55,7 +55,7 @@ export class ExtensionError extends Error {
 export function extensionsEnvironment(env: NodeJS.ProcessEnv): ExtensionOptions | undefined {
   if (env.MARS_EXTENSIONS_DISABLED === '1' || !env.MARS_EXTENSIONS_TIER) return;
   const tier = tierSchema.parse(env.MARS_EXTENSIONS_TIER);
-  const roleTiers = z.record(tierSchema).parse(JSON.parse(env.MARS_EXTENSIONS_ROLE_TIERS || '{}'));
+  const roleTiers = z.record(z.string(), tierSchema).parse(JSON.parse(env.MARS_EXTENSIONS_ROLE_TIERS || '{}'));
   const limits = (key: string, fallback: number, min: number, max: number): number => {
     const value = env[key] ?? String(fallback);
     const number = Number(value);

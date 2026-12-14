@@ -127,7 +127,9 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   const parseJson = express.json({ limit: avatars ? '1536kb' : '1mb' });
   const mcpRate = authRateLimit(store, 'mcp', 300);
   app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
-    const server = new McpServer({ name: SERVICE, version: VERSION }, { capabilities: { tools: {} } });
+    const server = new McpServer({ name: SERVICE, version: VERSION }, {
+      capabilities: { tools: {} }, maxToolInputElements: 1024,
+    });
     registerMarsTools(server);
     registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
     if (files) registerFileTools(server, req.auth!, files);

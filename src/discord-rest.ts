@@ -93,7 +93,7 @@ export class DiscordRest {
   constructor(private readonly guildId: string, private readonly token: string, private readonly scope: ChannelScope,
     private readonly fetchRest = fetch, private readonly clock = Date.now) {}
 
-  private async get<T>(path: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>, signal?: AbortSignal): Promise<T> {
+  private async get<T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal): Promise<T> {
     const timeout = AbortSignal.timeout(15_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     for (;;) {

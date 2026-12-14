@@ -5,13 +5,13 @@ import { isServicePrincipal } from './auth-types.js';
 import { DiscordId } from './discord-rest.js';
 
 const eventFields = z.object({
-  title: z.string({ required_error: 'title is required' }).trim().min(1, 'title is required').max(250),
+  title: z.string({ error: issue => issue.input === undefined ? 'title is required' : undefined }).trim().min(1, 'title is required').max(250),
   start: z.string().datetime({ offset: true, message: 'start must be an ISO 8601 timestamp with an offset' })
     .regex(/(?:Z|[+-]\d\d:\d\d)$/, 'Use a UTC offset such as -08:00'),
   end: z.string().datetime({ offset: true, message: 'end must be an ISO 8601 timestamp with an offset' })
     .regex(/(?:Z|[+-]\d\d:\d\d)$/, 'Use a UTC offset such as -08:00'),
-  location: z.string({ required_error: 'location is required' }).trim().min(1, 'location is required').max(1000),
-  description: z.string({ required_error: 'description is required' }).trim().min(1, 'description is required').max(8000),
+  location: z.string({ error: issue => issue.input === undefined ? 'location is required' : undefined }).trim().min(1, 'location is required').max(1000),
+  description: z.string({ error: issue => issue.input === undefined ? 'description is required' : undefined }).trim().min(1, 'description is required').max(8000),
 });
 const checkDates = ({ start, end }: { start?: string; end?: string }, ctx: z.RefinementCtx) => {
   if (start && end && !(Date.parse(start) < Date.parse(end))) {

@@ -17,12 +17,12 @@
     "smoke": "node --experimental-sqlite scripts/smoke.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "csv-parse": "^6.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "csv-parse": "^7.0.2",
     "express": "^5.1.0",
     "markdown-it": "^14.1.0",
     "node-ical": "^0.27.7",
-    "zod": "^3.25.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",

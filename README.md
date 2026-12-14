@@ -21,6 +21,10 @@ npm start
 
 `npm run dev` runs the TypeScript entrypoint with a watcher. Without Discord configuration the server still serves health/discovery and rejects new login attempts with 503. There are no development bearer tokens or authentication bypasses.
 
+The authenticated MCP endpoint caps tool arguments at 1,024 combined array
+elements and object keys. Request bodies are limited to 1 MiB, or 1.5 MiB when
+avatar uploads are enabled to fit a 1 MiB image encoded as Base64.
+
 ## Discord application
 
 In the [Discord Developer Portal](https://discord.com/developers/applications), create/configure an application and register the appropriate exact OAuth redirect:

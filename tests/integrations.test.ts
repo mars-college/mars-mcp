@@ -46,6 +46,31 @@ test('service bearers accept hashes, reject unknowns, filter roles and cannot pu
   assert.match((await rpc('fixture-bearer', 'tools/call', { name: 'character_create', arguments: { name: 'Test', description: 'Test', avatarUrl: 'https://example.org/test.png' } })).text, /service principals cannot/);
 });
 
+test('MCP caps tool argument elements independently of request bytes', async t => {
+  const { app, store } = createApp(config);
+  const server = createServer(app).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); store.close(); });
+  const address = server.address(); assert(address && typeof address !== 'string');
+  async function lookup(extraElements: number) {
+    const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer fixture-bearer', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+        name: 'mars_lookup', arguments: { list_topics: true, unused: Array<string>(extraElements).fill('fixture') },
+      } }),
+    });
+    assert.equal(response.status, 200);
+    return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result;
+  }
+  const accepted = await lookup(1022);
+  assert.equal(accepted.isError, undefined);
+  assert.match(accepted.content[0].text, /Available topics/);
+  const rejected = await lookup(1023);
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /more than the maximum of 1024 elements/);
+});
+
 test('Cuelight fake assigns web media by unique human name and forwards generation', async t => {
   const videoOptions = await fakeExtractor(t, "console.error('Unsupported URL: fixture');process.exit(1)");
   let reportUnavailable = false;
