@@ -57,11 +57,17 @@ const mediaSchema = z.object({ id: z.string(), kind: z.enum(['file', 'web']), ta
   artifact: z.object({ digest: z.string() }).passthrough().optional() }).passthrough();
 type Media = z.infer<typeof mediaSchema>;
 const runFile = promisify(execFile);
-async function extract(binary: string, args: string[], timeout: number): Promise<string> {
+const html5FormatError = /^ERROR: \[html5\] .+: Requested format is not available\. Use --list-formats for a list of available formats$/;
+async function extract(binary: string, args: string[], timeout: number, allowHtml5Page = false): Promise<string> {
   try { return (await runFile(binary, args, { timeout, maxBuffer: 2 * 1024 * 1024 })).stdout; }
   catch (error) {
     const detail = error as { stderr?: string; killed?: boolean };
-    if (detail.stderr?.includes('Unsupported URL:')) throw new Error('Unsupported video URL');
+    if (!detail.killed && detail.stderr) {
+      if (detail.stderr.includes('Unsupported URL:') ||
+        (allowHtml5Page && detail.stderr.trim().split(/\r?\n/).every(line => html5FormatError.test(line)))) {
+        throw new Error('Unsupported video URL');
+      }
+    }
     throw new Error(`Video extractor failed${detail.killed ? ' (timeout)' : ''}; source may be unavailable or require authentication`);
   }
 }
@@ -142,6 +148,7 @@ export async function videoMedia(url: string, options: VideoOptions, upstream: R
   const reused = existing.find(media => media.tags?.includes(tag));
   if (reused) return reused;
   const directMp4 = source.protocol === 'https:' && /\.mp4$/i.test(source.pathname);
+  const directMedia = /\.(?:mp4|m4v|mov|webm|mkv|avi|ogv|mp3|m4a|aac|ogg|opus|wav|flac|m3u8|mpd)$/i.test(source.pathname);
   const common = ['--ignore-config', '--no-playlist', '--no-warnings', '--socket-timeout', '15', '--retries', '1',
     '-f', directMp4 ? 'b*[ext=mp4][protocol=https]'
       : 'bv[vcodec^=avc1][height<=720]+ba[acodec^=mp4a]/b[vcodec^=avc1][acodec^=mp4a][height<=720]'];
@@ -149,11 +156,11 @@ export async function videoMedia(url: string, options: VideoOptions, upstream: R
   try {
     metadata = z.object({ duration: z.number().nullish(), is_live: z.boolean().optional(), title: z.string().optional(),
       filesize: z.number().nullish(), filesize_approx: z.number().nullish() }).parse(JSON.parse(
-        await extract(options.ytDlpPath, [...common, '--dump-single-json', '--skip-download', '--', url], 30000)));
+        await extract(options.ytDlpPath, [...common, '--dump-single-json', '--skip-download', '--', url], 30000, !directMedia)));
   } catch (error) {
     if (error instanceof Error && error.message === 'Unsupported video URL') {
       if (directMp4) throw new Error('Video URL did not return an MP4');
-      return mediaSchema.parse(await request('/media', 'POST', { kind: 'web', url, title: `Mars · ${url}` }));
+      if (!directMedia) return mediaSchema.parse(await request('/media', 'POST', { kind: 'web', url, title: `Mars · ${url}` }));
     }
     throw error;
   }

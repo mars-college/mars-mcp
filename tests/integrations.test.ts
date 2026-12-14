@@ -71,14 +71,33 @@ test('MCP caps tool argument elements independently of request bytes', async t =
   assert.match(rejected.content[0].text, /more than the maximum of 1024 elements/);
 });
 
-test('Cuelight fake assigns web media by unique human name and forwards generation', async t => {
-  const videoOptions = await fakeExtractor(t, "console.error('Unsupported URL: fixture');process.exit(1)");
+test('Cuelight assigns web pages by name and keeps video extractor errors as failures', async t => {
+  const pageUrl = 'https://mars.college';
+  const formatError = 'Requested format is not available. Use --list-formats for a list of available formats';
+  const html5Errors = [1, 2].map(index => `ERROR: [html5] mars-${index}: ${formatError}`).join('\n');
+  const forbidden = 'ERROR: [generic] Unable to download webpage: HTTP Error 403: Forbidden';
+  const videoOptions = await fakeExtractor(t, `
+    const url = new URL(a.at(-1));
+    if (url.pathname === '/download-failure' && a.includes('--dump-single-json')) {
+      console.log(JSON.stringify({ duration: 30 }));
+    } else {
+      console.error({
+        '/forbidden': ${JSON.stringify(forbidden)},
+        '/mixed-errors': ${JSON.stringify(`${html5Errors}\n${forbidden}`)},
+        '/other-extractor': ${JSON.stringify(`ERROR: [youtube] fixture: ${formatError}`)},
+      }[url.pathname] ?? (url.hostname === 'example.com' ? 'Unsupported URL: fixture' : ${JSON.stringify(html5Errors)}));
+      process.exitCode = 1;
+    }
+  `);
   let reportUnavailable = false;
-  const calls: { url: string; method?: string; body?: unknown }[] = [];
+  const writes: { url: string; method: string; body?: unknown }[] = [];
   const fake: typeof fetch = async (input, init) => {
     assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer scoped');
     if (init?.method === 'PUT') assert.equal(new Headers(init.headers).get('If-Match'), '"generation:7"');
-    const url = String(input); calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const url = String(input);
+    if (init?.method && init.method !== 'GET') {
+      writes.push({ url, method: init.method, body: init.body ? JSON.parse(String(init.body)) : undefined });
+    }
     if (reportUnavailable && url.endsWith('/status')) return new Response('', { status: 503 });
     return Response.json(url.includes('/nodes?') ? { items: [{ id: 'test-node', name: 'Fixture Screen', desiredGeneration: 7 }], page: {} }
       : url.includes('/media?') ? { items: [], page: {} }
@@ -89,15 +108,30 @@ test('Cuelight fake assigns web media by unique human name and forwards generati
   const { app, store } = createApp(config, { ...videoOptions, cuelightUrl: 'https://cuelight.invalid', cuelightToken: 'scoped', fetchIntegration: fake });
   const server = createServer(app).listen(0, '127.0.0.1'); await new Promise<void>(r => server.once('listening', r));
   t.after(() => { server.close(); store.close(); }); const address = server.address(); assert(address && typeof address !== 'string');
-  const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST', headers: { Authorization: 'Bearer fixture-bearer', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cuelight_play', arguments: { node: 'fixture screen', url: 'https://www.youtube.com/watch?v=fixture' } } }) });
-  const text = await response.text();
+  async function play(url: string) {
+    const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST',
+      headers: { Authorization: 'Bearer fixture-bearer', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cuelight_play', arguments: { node: 'fixture screen', url } } }) });
+    return response.text();
+  }
+  const text = await play(pageUrl);
   assert.match(text, /web-media/);
   assert.match(text, /\\?"playing\\?":true/);
   assert.match(text, /\\?"assignedGeneration\\?":8/);
-  assert.deepEqual(calls.find(call => call.method === 'PUT')?.body, { mediaId: 'web-media', expectedGeneration: 7, deliveryMode: 'stream' });
+  assert.deepEqual(writes, [
+    { url: 'https://cuelight.invalid/api/v1/media', method: 'POST', body: { kind: 'web', url: pageUrl, title: `Mars · ${pageUrl}` } },
+    { url: 'https://cuelight.invalid/api/v1/nodes/test-node/assignment', method: 'PUT',
+      body: { mediaId: 'web-media', expectedGeneration: 7, deliveryMode: 'stream' } },
+  ]);
+  for (const path of ['forbidden', 'mixed-errors', 'other-extractor', 'video.mp4?token=fixture', 'video.webm', 'download-failure']) {
+    writes.length = 0;
+    const failure = await play(`${pageUrl}/${path}`);
+    assert.match(failure, /"isError":true/, path);
+    assert.match(failure, /Video extractor failed/, path);
+    assert.deepEqual(writes, [], path);
+  }
   reportUnavailable = true;
-  const unconfirmed = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST', headers: { Authorization: 'Bearer fixture-bearer', 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cuelight_play', arguments: { node: 'Fixture Screen', url: 'https://example.com/' } } }) });
-  const unconfirmedText = await unconfirmed.text();
+  const unconfirmedText = await play('https://example.com/');
   assert.match(unconfirmedText, /\\?"playing\\?":false/);
   assert.match(unconfirmedText, /assignment succeeded but playback is unconfirmed/);
   const wrapper = await fetch(`http://127.0.0.1:${address.port}/cuelight/youtube/jfKfPfyJRdk`);

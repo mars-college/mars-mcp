@@ -14,7 +14,7 @@ const directory = mkdtempSync(join(tmpdir(), 'mars-smoke-'));
 const server = createServer();
 const clients = [];
 let store;
-let roleIds = ['77'];
+let roleIds = ['27', '77'];
 const deadline = setTimeout(() => {
   console.error('FAIL: smoke exceeded 30 seconds');
   process.exit(1);
@@ -29,7 +29,7 @@ try {
   const config = {
     issuer: origin, resource: `${origin}/mcp`, databasePath: join(directory, 'auth.sqlite'),
     discordClientId: '1', discordClientSecret: 'synthetic-only', discordGuildId: '3',
-    roleMap: { '77': 'demo-reader' }, sessionTtl: 900,
+    roleMap: { '27': 'mars-2027', '77': 'demo-reader' }, requiredRoles: ['mars-2027'], sessionTtl: 900,
   };
   const fixture = async (input) => {
     const url = String(input);
@@ -112,7 +112,7 @@ try {
   const tool = await reader.mcp.callTool({ name: 'read_resource', arguments: { uri } });
   assert.notEqual(tool.isError, true);
   console.log('PASS synthetic Discord → PKCE → consent → native MCP list/read and helper tool');
-  roleIds = [];
+  roleIds = ['27'];
   const member = await login();
   assert.deepEqual((await member.mcp.listResources()).resources, []);
   const hidden = await member.mcp.callTool({ name: 'read_resource', arguments: { uri } });
