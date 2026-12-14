@@ -566,7 +566,7 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
     assert.equal(path, '/v1/chat/completions');
     const body = JSON.parse(String(init?.body));
     assert.equal(body.reasoning_effort, 'low');
-    assert(body.max_tokens <= 1720);
+    assert(body.max_tokens <= 2400);
     const prompt = body.messages[1].content as string;
     prompts.push(prompt);
     const data = prompt.startsWith('[') ? {
@@ -661,4 +661,77 @@ test('Discord digest keeps a rolling cursor, debounces, gates on model idleness,
   await resumed.cycle();
   assert.equal(JSON.parse(prompts[8]!)[0].previous, '');
   assert.doesNotMatch(prompts[8]!, /Workshop announced/);
+});
+
+test('Discord digest raises the overall token cap once, then backs off exponentially without logging content', async t => {
+  let clock = Date.parse('2025-03-04T00:00:00Z');
+  let id = 2000;
+  const message = (content: string, timestamp = new Date(clock).toISOString()) =>
+    ({ id: String(++id), channel_id: PUBLIC, content, timestamp, author: { id: MEMBER, username: 'sample', global_name: 'Sample Display' } });
+  const open = [message('Workshop secret-fixture plan', '2025-03-03T00:00:00Z')];
+  const fetchRest: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    const base = `/api/v10/guilds/${GUILD}`;
+    if (path === '/api/v10/users/@me') return Response.json({ id: BOT });
+    if (path === base) return Response.json({ owner_id: OWNER });
+    if (path === `${base}/roles`) return Response.json([{ id: GUILD, permissions: '66560' }]);
+    if (path === `${base}/channels`) return Response.json([{ id: PUBLIC, name: 'general', type: 0, permission_overwrites: [] }]);
+    if (path.startsWith(`${base}/members/`)) return Response.json({ roles: [] });
+    assert.equal(path, `/api/v10/channels/${PUBLIC}/messages`);
+    return Response.json(open.toReversed());
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'mars-digest-backoff-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = discordArchiveEnvironment(GUILD, { DISCORD_BOT_TOKEN: 'fixture-token', MARS_DISCORD_ARCHIVE_PATH: join(dir, 'discord.sqlite'),
+    MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([PUBLIC]) })!;
+  const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
+
+  assert.equal(discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1' })!.overallMaxTokens, 2400);
+  assert.equal(discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1', MARS_DISCORD_DIGEST_OVERALL_MAX_TOKENS: '3000' })!.overallMaxTokens, 3000);
+  for (const bad of ['10', '9000', '2.5', 'many']) {
+    assert.throws(() => discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1', MARS_DISCORD_DIGEST_OVERALL_MAX_TOKENS: bad }), /OVERALL_MAX_TOKENS/);
+  }
+  const options = discordDigestEnvironment({ MARS_DISCORD_DIGEST: '1' })!;
+  let mode: 'ok' | 'length' | 'http' = 'length';
+  const caps: number[] = [], logs: string[] = [];
+  const fetchModel: typeof fetch = async (input, init) => {
+    if (new URL(String(input)).pathname === '/metrics') return new Response('llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n');
+    const body = JSON.parse(String(init?.body));
+    const prompt = body.messages[1].content as string;
+    const channels = prompt.startsWith('[');
+    if (mode === 'http') return new Response('upstream detail', { status: 500 });
+    if (!channels) caps.push(body.max_tokens);
+    const data = channels ? { summaries: JSON.parse(prompt).map(() => 'Summary of general.') }
+      : { discussion: '- Overview.', plans: '- Plan.', dates: '- Date.', questions: '- Question.' };
+    const length = !channels && mode === 'length';
+    return Response.json({ choices: [{ finish_reason: length ? 'length' : 'stop', message: { content: length ? '{"discussion":"Workshop secret-fixture' : JSON.stringify(data) } }],
+      usage: { prompt_tokens: 200, completion_tokens: length ? body.max_tokens : 40 } });
+  };
+  const digest = new DiscordDigest(archive, options, { fetchModel, now: () => clock, log: line => logs.push(line) });
+  t.after(async () => { await digest.close(); await archive.close(); });
+  await archive.poll();
+
+  assert.equal(await digest.cycle(), 3000, 'channel summaries succeed');
+  assert.equal(await digest.cycle(), 3000, 'the first cap hit retries promptly with a larger budget');
+  assert(logs.some(line => line.includes('retrying with max_tokens=4800')));
+  assert.equal(await digest.cycle(), 60_000);
+  assert.equal(await digest.cycle(), 120_000);
+  mode = 'http';
+  assert.equal(await digest.cycle(), 240_000);
+  assert.deepEqual(caps, [2400, 4800, 4800], 'the cap never grows past twice the configured value');
+  for (let i = 0; i < 6; i++) await digest.cycle();
+  assert.equal(await digest.cycle(), 30 * 60_000, 'backoff is capped at 30 minutes');
+  const failures = logs.filter(line => line.includes('cycle failed'));
+  assert.match(failures[0]!, /reason=token_limit consecutive=1 retry_s=60$/);
+  assert.match(failures[2]!, /reason=http_500 consecutive=3 retry_s=240$/);
+
+  mode = 'ok';
+  assert.equal(await digest.cycle(), 3000, 'the overall digest is written once the model completes');
+  assert.equal(await digest.cycle(), 30_000, 'nothing left to do');
+  open.push(message('Another plan'));
+  await archive.poll();
+  clock += 15 * 60_000;
+  mode = 'http';
+  assert.equal(await digest.cycle(), 60_000, 'a good cycle resets the backoff');
+  assert(!logs.some(line => /secret-fixture|Workshop|upstream detail/.test(line)), 'logs never quote model output or Discord content');
 });

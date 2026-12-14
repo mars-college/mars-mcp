@@ -14,9 +14,15 @@ const CHANNEL_BYTES = 3400;
 const READY_CHECK_MS = 30_000;
 const BUSY_BACKOFF_MS = 30_000;
 const ERROR_BACKOFF_MS = 60_000;
+// Failures back off exponentially (1, 2, 4 ... minutes) up to this ceiling, then reset after a good cycle.
+const MAX_ERROR_BACKOFF_MS = 30 * 60_000;
+// gpt-oss counts its reasoning against max_tokens, so the overall digest needs headroom beyond the
+// ~500 tokens of JSON it returns. 1400 was hit often enough to loop every ~75 s.
+const OVERALL_MAX_TOKENS = 2400;
+const OVERALL_MAX_TOKENS_LIMIT = 8192;
 const BETWEEN_CALLS_MS = 3000;
 
-interface DigestOptions { origin: URL; key?: string; title: string }
+interface DigestOptions { origin: URL; key?: string; title: string; overallMaxTokens?: number }
 interface DigestEntry { uri: string; channel?: string; name: string; text: string; updated: number }
 interface BatchChannel { candidate: Candidate; cursor: string; count: number; input: string }
 class DigestTokenLimit extends Error {}
@@ -38,7 +44,11 @@ export function discordDigestEnvironment(env: NodeJS.ProcessEnv): DigestOptions 
   if (keyFile && !key) throw new Error('Discord digest model key file is empty');
   const title = env.MARS_DISCORD_DIGEST_TITLE?.trim() || 'Mars 2027 so far';
   if (Buffer.byteLength(title) > 200) throw new Error('MARS_DISCORD_DIGEST_TITLE must be at most 200 bytes');
-  return { origin, key, title };
+  const overallMaxTokens = Number(env.MARS_DISCORD_DIGEST_OVERALL_MAX_TOKENS?.trim() || OVERALL_MAX_TOKENS);
+  if (!Number.isInteger(overallMaxTokens) || overallMaxTokens < 600 || overallMaxTokens > OVERALL_MAX_TOKENS_LIMIT) {
+    throw new Error(`MARS_DISCORD_DIGEST_OVERALL_MAX_TOKENS must be an integer in 600..${OVERALL_MAX_TOKENS_LIMIT}`);
+  }
+  return { origin, key, title, overallMaxTokens };
 }
 
 function clip(text: string, maxBytes: number): string {
@@ -68,6 +78,15 @@ const completion = z.object({
   usage: z.object({ prompt_tokens: z.number().int().nonnegative(), completion_tokens: z.number().int().nonnegative() }),
 });
 
+// Log a category only: model output and parse errors can quote Discord content.
+function failureReason(error: unknown): string {
+  if (error instanceof DigestTokenLimit) return 'token_limit';
+  if (error instanceof Error && /^Model returned HTTP \d{3}$/.test(error.message)) return `http_${error.message.slice(-3)}`;
+  if (error instanceof Error && error.message === 'Model did not complete within the digest budget') return 'budget';
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return 'timeout';
+  return 'invalid_output';
+}
+
 export class DiscordDigest {
   private readonly fetchModel: typeof fetch;
   private readonly now: () => number;
@@ -77,12 +96,15 @@ export class DiscordDigest {
   private timer?: NodeJS.Timeout;
   private running?: Promise<number>;
   private batchWidth = BATCH_CHANNELS;
+  private overallMaxTokens: number;
+  private failures = 0;
 
   constructor(private readonly archive: DiscordArchive, private readonly options: DigestOptions, runtime: DigestRuntime = {}) {
     this.store = archive.createDigestStore();
     this.fetchModel = runtime.fetchModel ?? fetch;
     this.now = runtime.now ?? Date.now;
     this.log = runtime.log ?? console.log;
+    this.overallMaxTokens = options.overallMaxTokens ?? OVERALL_MAX_TOKENS;
   }
 
   start(): void {
@@ -103,9 +125,17 @@ export class DiscordDigest {
 
   cycle(): Promise<number> {
     if (this.stop.signal.aborted) return Promise.resolve(ERROR_BACKOFF_MS);
-    return this.running ??= this.refresh().catch(() => {
-      if (!this.stop.signal.aborted) this.log('[mars-mcp] Discord digest cycle failed');
-      return ERROR_BACKOFF_MS;
+    return this.running ??= this.refresh().then(interval => {
+      // A busy model is neither progress nor failure: keep the current backoff level.
+      if (interval !== BUSY_BACKOFF_MS) this.failures = 0;
+      return interval;
+    }, error => {
+      this.failures++;
+      const retry = Math.min(ERROR_BACKOFF_MS * 2 ** Math.min(this.failures - 1, 16), MAX_ERROR_BACKOFF_MS);
+      if (!this.stop.signal.aborted) {
+        this.log(`[mars-mcp] Discord digest cycle failed reason=${failureReason(error)} consecutive=${this.failures} retry_s=${retry / 1000}`);
+      }
+      return retry;
     }).finally(() => { this.running = undefined; });
   }
 
@@ -125,7 +155,7 @@ export class DiscordDigest {
   }
 
   private async summarize(kind: 'channels' | 'overall', phase: 'backfill' | 'steady', input: string, count: number): Promise<string[] | undefined> {
-    const maxTokens = kind === 'channels' ? 670 + 210 * count : 1400;
+    const maxTokens = kind === 'channels' ? 670 + 210 * count : this.overallMaxTokens;
     const body = JSON.stringify({
       messages: [{ role: 'system', content: kind === 'channels' ? channelPrompt : overallPrompt },
         { role: 'user', content: input }],
@@ -238,7 +268,16 @@ export class DiscordDigest {
       lines.push(line);
       remaining -= Buffer.byteLength(line) + 1;
     }
-    const summaries = await this.summarize('overall', phase, lines.join('\n'), 1);
+    const summaries = await this.summarize('overall', phase, lines.join('\n'), 1).catch(error => {
+      // Hitting the cap once raises it for this process (to at most twice the configured value) and
+      // retries soon; a second hit falls through to the exponential backoff in cycle().
+      const ceiling = Math.min(2 * (this.options.overallMaxTokens ?? OVERALL_MAX_TOKENS), OVERALL_MAX_TOKENS_LIMIT);
+      if (!(error instanceof DigestTokenLimit) || this.overallMaxTokens >= ceiling) throw error;
+      this.overallMaxTokens = ceiling;
+      this.log(`[mars-mcp] Discord digest overall hit its token cap; retrying with max_tokens=${ceiling}`);
+      return null;
+    });
+    if (summaries === null) return BETWEEN_CALLS_MS;
     if (!summaries) return BUSY_BACKOFF_MS;
     const current = this.archive.digestChannels();
     const currentRows = new Map(this.store.channels().map(row => [row.id, row]));
