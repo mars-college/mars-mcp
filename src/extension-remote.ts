@@ -1,39 +1,17 @@
 import { lookup } from 'node:dns/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 import { checkServerIdentity } from 'node:tls';
 import {
   CallToolResultSchema, InitializeResultSchema, JSONRPCErrorResponseSchema, JSONRPCResultResponseSchema,
   LATEST_PROTOCOL_VERSION, ListToolsResultSchema, SUPPORTED_PROTOCOL_VERSIONS,
   type CallToolResult, type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
+import { hostnameOf, isPublicAddress } from './public-address.js';
 
 const MAX_TOOLS = 20;
 const TOOL_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,35}$/;
-const specialAddresses = new BlockList();
-for (const [network, prefix] of [
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
-  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
-  ['192.31.196.0', 24], ['192.52.193.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
-  ['192.175.48.0', 24], ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24],
-  ['224.0.0.0', 3],
-] as const) specialAddresses.addSubnet(network, prefix, 'ipv4');
-for (const [network, prefix] of [
-  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['2620:4f:8000::', 48], ['3fff::', 20],
-] as const) specialAddresses.addSubnet(network, prefix, 'ipv6');
-const globalIPv6 = new BlockList();
-globalIPv6.addSubnet('2000::', 3, 'ipv6');
-
-function isPublicAddress(address: string): boolean {
-  const family = isIP(address);
-  if (family === 4) return !specialAddresses.check(address, 'ipv4');
-  return family === 6 && globalIPv6.check(address, 'ipv6') && !specialAddresses.check(address, 'ipv6');
-}
-
-function hostnameOf(url: URL): string {
-  return url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
-}
 
 function loopbackAddress(hostname: string): string | undefined {
   if (hostname === 'localhost' || hostname === 'localhost.') return '127.0.0.1';

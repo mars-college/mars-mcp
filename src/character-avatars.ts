@@ -4,9 +4,10 @@ import { once } from 'node:events';
 import { access, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { get, type RequestOptions } from 'node:https';
-import { BlockList, isIP, type TcpNetConnectOpts } from 'node:net';
+import { isIP, type TcpNetConnectOpts } from 'node:net';
 import { join, resolve } from 'node:path';
 import type { RequestHandler } from 'express';
+import { hostnameOf, isPublicAddress } from './public-address.js';
 
 const maxBytes = 1024 * 1024;
 export const maxAvatarBase64Length = Math.ceil(maxBytes / 3) * 4;
@@ -22,27 +23,10 @@ function imageExtension(data: Buffer): keyof typeof types {
   throw new Error('Upload a PNG, JPEG or WebP image');
 }
 
-const nonPublic = new BlockList();
-for (const [address, prefix] of [
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
-  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
-  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3],
-] as const) nonPublic.addSubnet(address, prefix);
-for (const [address, prefix] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]] as const) {
-  nonPublic.addSubnet(address, prefix, 'ipv6');
-}
-const globalV6 = new BlockList();
-globalV6.addSubnet('2000::', 3, 'ipv6');
-function publicAddress(address: string, family: number): boolean {
-  if (family === 4) return !nonPublic.check(address, 'ipv4');
-  return family === 6 && globalV6.check(address, 'ipv6') && !nonPublic.check(address, 'ipv6');
-}
-
 async function download(value: string): Promise<Buffer> {
   const url = new URL(value);
-  const literal = url.hostname.replace(/^\[|\]$/g, '');
-  const family = isIP(literal);
-  if (url.protocol !== 'https:' || url.port || url.username || url.password || (family && !publicAddress(literal, family))) {
+  const literal = hostnameOf(url);
+  if (url.protocol !== 'https:' || url.port || url.username || url.password || (isIP(literal) && !isPublicAddress(literal))) {
     throw new Error('Use a direct public HTTPS image URL');
   }
   const options: RequestOptions & Pick<TcpNetConnectOpts, 'autoSelectFamily'> = {
@@ -50,7 +34,7 @@ async function download(value: string): Promise<Buffer> {
     // Use a vetted address for the actual connection, without a second DNS lookup.
     lookup(host, _options, done) {
       lookup(host, { all: true }, (error, addresses) => {
-        const address = error ? undefined : addresses.find(item => publicAddress(item.address, item.family));
+        const address = error ? undefined : addresses.find(item => isPublicAddress(item.address));
         if (address) done(null, address.address, address.family);
         else done(new Error('Host has no public addresses'), '', 0);
       });

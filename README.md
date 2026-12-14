@@ -81,6 +81,14 @@ to ten seconds for matching fresh generation/release-digest/playing confirmation
 `playing: false` means unconfirmed, not a failed assignment. Actual renderer
 screenshots are required to prove advancing video frames.
 
+The importer rejects internal hostnames, non-public IP literals, and hostnames
+that do not resolve exclusively to public addresses within five seconds. This
+checks the input URL only: yt-dlp and its subprocesses can resolve names again,
+follow redirects, and fetch related URLs. This does not prevent DNS rebinding or
+requests to internal addresses later in extraction. To accept untrusted URLs, run the
+extractor and its child processes behind an enforced public-only egress policy;
+proxy settings or pinning just the first hostname are not such a policy.
+
 Set `MARS_GATEWAY_URL` to the private gateway origin and `MARS_GATEWAY_TOKEN`
 to its shared bearer. `characters_list`, `character_create`, `character_update`,
 `character_delete`, `character_say`, and `character_mentions` call its

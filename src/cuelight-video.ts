@@ -1,49 +1,58 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import type { LookupAddress } from 'node:dns';
+import { lookup } from 'node:dns/promises';
 import { once } from 'node:events';
 import { createWriteStream } from 'node:fs';
 import { mkdtemp, mkdir, open, rm, stat } from 'node:fs/promises';
-import { BlockList, isIP } from 'node:net';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { z } from 'zod';
+import { hostnameOf, isPublicAddress } from './public-address.js';
 
-// Block requests to non-public addresses (SSRF). The avatar and extension
-// fetchers already do this; cuelight_play did not. Keep the same ranges.
-const nonPublic = new BlockList();
-for (const [address, prefix] of [
-  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
-  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
-  ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3],
-] as const) nonPublic.addSubnet(address, prefix);
-for (const [address, prefix] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]] as const) {
-  nonPublic.addSubnet(address, prefix, 'ipv6');
-}
-const globalV6 = new BlockList();
-globalV6.addSubnet('2000::', 3, 'ipv6');
-function publicAddress(address: string, family: number): boolean {
-  if (family === 4) return !nonPublic.check(address, 'ipv4');
-  return family === 6 && globalV6.check(address, 'ipv6') && !nonPublic.check(address, 'ipv6');
-}
+const NON_PUBLIC_NAME = /(?:^|\.)(?:localhost|localdomain|local|internal|lan|corp|home|home\.arpa|test|invalid|example|onion|alt)$/;
+type ResolveHostname = (hostname: string) => Promise<readonly LookupAddress[]>;
+const lookupAll: ResolveHostname = hostname => lookup(hostname, { all: true });
 
-// Reject a URL whose host is a literal internal/link-local IP before handing it
-// to yt-dlp. This closes the direct SSRF (e.g. http://127.0.0.1, http://10.x,
-// http://169.254.169.254). A hostname that *resolves* to an internal address is
-// not covered here: yt-dlp does its own DNS, so a resolve-and-pin layer plus a
-// network egress policy on the importer is the follow-up for DNS-based SSRF.
-function assertPublicVideoUrl(value: string): void {
-  const literal = new URL(value).hostname.replace(/^\[|\]$/g, '');
-  const family = isIP(literal);
-  if (family && !publicAddress(literal, family)) {
-    throw new Error('Video URL must point to a public address');
+async function assertPublicVideoHost(hostname: string, resolveHostname: ResolveHostname): Promise<void> {
+  const rejected = 'Video URL must point to a public address';
+  if (isIP(hostname)) {
+    if (!isPublicAddress(hostname)) throw new Error(rejected);
+    return;
   }
+  const name = hostname.replace(/\.$/, '');
+  if (!name.includes('.') || NON_PUBLIC_NAME.test(name)) throw new Error(rejected);
+
+  const timer = new AbortController();
+  let addresses: readonly LookupAddress[] | undefined;
+  try {
+    // Use the OS resolver (including hosts/NSS) without filtering either address family.
+    addresses = await Promise.race([
+      resolveHostname(hostname),
+      delay(5_000, undefined, { signal: timer.signal, ref: false }),
+    ]);
+  } catch {
+    throw new Error('Video hostname could not be resolved');
+  } finally {
+    timer.abort();
+  }
+  if (!addresses?.length) throw new Error('Video hostname could not be resolved');
+  if (addresses.some(({ address }) => !isPublicAddress(address))) throw new Error(rejected);
 }
 
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_DURATION = 900;
 type Request = (path: string, method?: string, body?: unknown, headers?: Record<string, string>) => Promise<unknown>;
-export interface VideoOptions { ytDlpPath?: string; ffmpegPath?: string; ffprobePath?: string; videoScratchDir?: string }
+export interface VideoOptions {
+  ytDlpPath?: string;
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  videoScratchDir?: string;
+  resolveVideoHostname?: ResolveHostname;
+}
 const mediaSchema = z.object({ id: z.string(), kind: z.enum(['file', 'web']), tags: z.array(z.string()).optional(),
   artifact: z.object({ digest: z.string() }).passthrough().optional() }).passthrough();
 type Media = z.infer<typeof mediaSchema>;
@@ -112,8 +121,9 @@ async function validateDirectMp4(binary: string, file: string, timeout: number):
 
 export async function videoMedia(url: string, options: VideoOptions, upstream: Request, send: typeof fetch, base?: string, token?: string): Promise<Media> {
   if (!options.ytDlpPath || !options.videoScratchDir) throw new Error('Video importer is not configured');
-  assertPublicVideoUrl(url);
   const deadline = Date.now() + 210000;
+  const source = new URL(url);
+  await assertPublicVideoHost(hostnameOf(source), options.resolveVideoHostname ?? lookupAll);
   const remaining = () => {
     const ms = deadline - Date.now();
     if (ms <= 0) throw new Error('Video import exceeded 210 second deadline');
@@ -131,7 +141,6 @@ export async function videoMedia(url: string, options: VideoOptions, upstream: R
   } while (cursor);
   const reused = existing.find(media => media.tags?.includes(tag));
   if (reused) return reused;
-  const source = new URL(url);
   const directMp4 = source.protocol === 'https:' && /\.mp4$/i.test(source.pathname);
   const common = ['--ignore-config', '--no-playlist', '--no-warnings', '--socket-timeout', '15', '--retries', '1',
     '-f', directMp4 ? 'b*[ext=mp4][protocol=https]'

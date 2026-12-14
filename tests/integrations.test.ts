@@ -18,7 +18,11 @@ async function fakeExtractor(t: { after: (fn: () => Promise<void>) => void }, be
   const binary = join(dir, 'yt-dlp');
   await writeFile(binary, `#!/usr/bin/env node\nconst fs=require('node:fs');const a=process.argv.slice(2);\n${behavior}\n`);
   await chmod(binary, 0o700);
-  return { ytDlpPath: binary, videoScratchDir: join(dir, 'scratch') };
+  return {
+    ytDlpPath: binary,
+    videoScratchDir: join(dir, 'scratch'),
+    resolveVideoHostname: async () => [{ address: '93.184.216.34', family: 4 }],
+  };
 }
 
 const config: AuthConfig = { issuer: 'http://127.0.0.1:4400', resource: 'http://127.0.0.1:4400/mcp', databasePath: ':memory:', discordClientId: '', discordClientSecret: '', discordGuildId: '', roleMap: {}, sessionTtl: 900,
@@ -130,13 +134,13 @@ test('video importer uploads real bytes, reuses source and digest, cleans scratc
     assert.equal(Buffer.from(init?.body as Uint8Array).toString(), 'fixture-video');
     return new Response(null, { status: 204 });
   };
-  const first = await videoMedia('https://video.invalid/fixture', options, request, send, 'https://cuelight.invalid', 'scoped');
+  const first = await videoMedia('https://video.example.org/fixture', options, request, send, 'https://cuelight.invalid', 'scoped');
   assert.equal(first.kind, 'file'); assert.equal(first.id, 'uploaded-media');
-  assert.equal((await videoMedia('https://video.invalid/fixture', options, request, send)).id, first.id);
+  assert.equal((await videoMedia('https://video.example.org/fixture', options, request, send)).id, first.id);
   assert.equal(uploads, 1);
   assert.deepEqual(await readdir(options.videoScratchDir), []);
   media = { id: 'same-digest', kind: 'file', artifact: { digest: createHash('sha256').update('fixture-video').digest('hex') } };
-  assert.equal((await videoMedia('https://video.invalid/other', options, request, send)).id, 'same-digest');
+  assert.equal((await videoMedia('https://video.example.org/other', options, request, send)).id, 'same-digest');
   assert.equal(uploads, 1);
 });
 
@@ -147,23 +151,47 @@ for (const [name, behavior, expected] of [
 ] as const) test(`video importer rejects ${name} without uploading`, async t => {
   const options = await fakeExtractor(t, behavior);
   const request = async () => ({ items: [], page: {} });
-  await assert.rejects(videoMedia('https://video.invalid/fixture', options, request, fetch), expected);
+  await assert.rejects(videoMedia('https://video.example.org/fixture', options, request, fetch), expected);
 });
 
 for (const url of [
   'http://127.0.0.1:4401/healthz', 'http://10.0.0.5/', 'http://169.254.169.254/latest/meta-data/',
   'http://192.168.1.1/', 'http://[::1]/', 'http://[fd00::1]/',
+  'http://localhost:4400/', 'http://media.localhost./', 'http://video/', 'http://video.internal/',
+  'http://video.home.arpa/', 'http://[::ffff:127.0.0.1]/',
 ]) test(`video importer rejects non-public address ${url} before the extractor runs`, async t => {
-  const options = await fakeExtractor(t, `console.log(JSON.stringify({duration:30}))`);
+  const fixture = await fakeExtractor(t, `console.log(JSON.stringify({duration:30}))`);
+  const options = { ...fixture, resolveVideoHostname: async () => {
+    assert.fail('Literal IPs and internal names must not reach DNS');
+  } };
   let requests = 0;
   const request = async () => { requests += 1; return { items: [], page: {} }; };
   await assert.rejects(videoMedia(url, options, request, fetch), /Video URL must point to a public address/);
   assert.equal(requests, 0);
 });
 
+for (const [label, records] of [
+  ['loopback', [{ address: '127.0.0.1', family: 4 }]],
+  ['mixed public and private', [{ address: '93.184.216.34', family: 4 }, { address: 'fd00::1', family: 6 }]],
+] as const) test(`video importer rejects a hostname with ${label} DNS answers`, async t => {
+  const fixture = await fakeExtractor(t, `console.log(JSON.stringify({duration:30}))`);
+  const names: string[] = [];
+  const options = { ...fixture, resolveVideoHostname: async (name: string) => { names.push(name); return records; } };
+  const request = async () => assert.fail('Rejected names must not reach Cuelight media lookup or the extractor');
+  await assert.rejects(videoMedia('https://video.example.org/fixture', options, request, fetch), /Video URL must point to a public address/);
+  assert.deepEqual(names, ['video.example.org']);
+});
+
+test('video importer rejects a hostname with no DNS answers', async t => {
+  const fixture = await fakeExtractor(t, `console.log(JSON.stringify({duration:30}))`);
+  const options = { ...fixture, resolveVideoHostname: async () => [] };
+  const request = async () => assert.fail('Unresolvable names must not reach Cuelight media lookup or the extractor');
+  await assert.rejects(videoMedia('https://video.example.org/fixture', options, request, fetch), /Video hostname could not be resolved/);
+});
+
 test('video importer rejects oversized downloaded file and cleans scratch', async t => {
   const options = await fakeExtractor(t, `if(a.includes('--dump-single-json'))console.log(JSON.stringify({duration:30}));else {const p=a[a.indexOf('-o')+1];fs.writeFileSync(p,'x');fs.truncateSync(p,257*1024*1024);}`);
-  await assert.rejects(videoMedia('https://video.invalid/fixture', options, async () => ({ items: [], page: {} }), fetch), /Video size exceeds/);
+  await assert.rejects(videoMedia('https://video.example.org/fixture', options, async () => ({ items: [], page: {} }), fetch), /Video size exceeds/);
   assert.deepEqual(await readdir(options.videoScratchDir), []);
 });
 
