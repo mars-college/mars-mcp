@@ -17,7 +17,7 @@ test('public OAuth registration, authorization, exchange, persistence and revoca
   const config: AuthConfig = {
     issuer: 'http://localhost', resource: 'http://localhost/mcp', databasePath: join(dir, 'auth.sqlite'),
     discordClientId: 'fixture', discordClientSecret: 'fixture', discordGuildId: 'fixture',
-    discordBotToken: 'fixture-bot', roleMap: { '22': 'student', '77': 'reader' }, sessionTtl: 900,
+    discordBotToken: 'fixture-bot', roleMap: { '22': 'student', '77': 'reader' }, requiredRoles: ['student', 'reader'], sessionTtl: 900,
   };
   const membership = { roles: ['77'] };
   let discordAvailable = true;
@@ -154,7 +154,7 @@ test('refresh rotation detects reuse, revokes families, and enforces live eligib
   const config: AuthConfig = {
     issuer: 'http://127.0.0.1', resource: 'http://127.0.0.1/mcp', databasePath: ':memory:',
     discordClientId: '1', discordClientSecret: 'fixture', discordGuildId: '3', discordBotToken: 'fixture',
-    roleMap: { '22': 'reader' }, sessionTtl: 60, refreshTtl: 3600,
+    roleMap: { '22': 'reader' }, requiredRoles: ['reader'], sessionTtl: 60, refreshTtl: 3600,
   };
   let member: { roles: string[]; pending?: boolean } | null = { roles: ['22'] };
   const fetchDiscord: typeof fetch = async () => member ? Response.json(member) : new Response(null, { status: 404 });

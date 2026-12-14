@@ -7,7 +7,7 @@ import { DEFAULT_REFRESH_TTL, discordConfigured } from './auth-config.js';
 import { authHeaders, authRateLimit, escapeHtml, htmlPage } from './auth-http.js';
 import { filesDenied, filesReturnPath } from './files-web.js';
 import { setWebSession } from './auth-web-session.js';
-import { communityRoles, DISCORD_API, DiscordMember } from './discord-membership.js';
+import { communityRoles, DISCORD_API, DiscordMember, hasRequiredRole } from './discord-membership.js';
 
 const COOKIE = 'mars_auth_browser';
 const FLOW_TTL = 600;
@@ -47,12 +47,28 @@ function connectPage(res: Response, flow: LoginFlow, flowId: string, browser: st
   htmlPage(res, 'Connect your Discord account', `<dl>${requestRows(flow)}</dl><p>This client requests read access to Mars resources on your behalf. It cannot gain more access than your community roles permit.</p><p>Continue only if you started this request. Client names are supplied by clients, not verified identities.</p><form method="post" action="/auth/discord"><input type="hidden" name="flow" value="${flowId}"><input type="hidden" name="csrf" value="${hash(`${browser}:${flowId}:discord`)}"><button>Continue with Discord</button></form>`, 200, 'https://discord.com');
 }
 
+function deniedRedirect(flow: LoginFlow, description?: string): string | undefined {
+  if (flow.kind !== 'oauth' || !flow.redirectUri) return undefined;
+  const redirect = new URL(flow.redirectUri);
+  redirect.searchParams.set('error', 'access_denied');
+  if (description) redirect.searchParams.set('error_description', description);
+  if (flow.state !== undefined) redirect.searchParams.set('state', flow.state);
+  return redirect.href;
+}
+
+// Shown instead of a bare redirect so people know why they were refused and what to do.
+function cohortRefusal(res: Response, flow: LoginFlow): void {
+  const back = deniedRedirect(flow, 'Mars MCP is limited to Mars 2027 participants and organizers');
+  const next = back ? `<p><a class="button" href="${escapeHtml(back)}">Return to ${escapeHtml(flow.clientName)}</a></p>`
+    : flow.kind === 'device' ? '<p>No agent access was granted. You can close this window.</p>'
+    : `<p><a class="button" href="/auth/${flow.kind}">Try again</a></p>`;
+  htmlPage(res, 'Mars 2027 members only', `<p>Mars MCP is for <strong>Mars College 2027</strong> participants and organizers. Your Discord account is in the Mars server, but it does not have the Mars 2027 role.</p><p>If you are joining Mars 2027, ask an organizer to give you the role in Discord, then sign in again.</p>${next}`, 403);
+}
+
 function deny(res: Response, flow: LoginFlow): void {
-  if (flow.kind === 'oauth' && flow.redirectUri) {
-    const redirect = new URL(flow.redirectUri);
-    redirect.searchParams.set('error', 'access_denied');
-    if (flow.state !== undefined) redirect.searchParams.set('state', flow.state);
-    res.redirect(303, redirect.href);
+  const redirect = deniedRedirect(flow);
+  if (redirect) {
+    res.redirect(303, redirect);
   } else {
     htmlPage(res, 'Authorization denied', '<p>No agent access was granted. Return to your client to start again.</p>', 403);
   }
@@ -178,6 +194,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
     if (!claimed) { res.status(400).json({ error: 'invalid_request', error_description: 'Invalid or expired OAuth state' }); return; }
     const { flow, id } = claimed;
     let notMember = false;
+    let notCohort = false;
     try {
       if (req.query.error || typeof req.query.code !== 'string' || req.query.code.length > 2048) throw new Error('Denied');
       const exchange = await fetchDiscord(`${DISCORD_API}/oauth2/token`, {
@@ -198,6 +215,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       if (!memberResponse.ok) throw new Error('Membership lookup failed');
       const member = DiscordMember.parse(await memberResponse.json());
       if (member.pending) { notMember = true; throw new Error('Membership screening pending'); }
+      if (!hasRequiredRole(config, member.roles)) { notCohort = true; throw new Error('Missing required role'); }
       flow.principal = { subject: user.id, guildId, username: user.username, membershipAt: now(),
         roles: communityRoles(config.roleMap, member.roles) };
       flow.status = 'approval';
@@ -213,6 +231,8 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       if (flow.principal) {
         setWebSession(res, store, config, flow.kind, flow.principal);
         res.redirect(303, flow.kind === 'files' ? filesReturnPath(flow.redirectUri) : `/${flow.kind}`);
+      } else if (notCohort) {
+        cohortRefusal(res, flow);
       } else if (notMember && flow.kind === 'files' && filesRole) {
         filesDenied(res, filesRole);
       } else {
@@ -222,6 +242,7 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       return;
     }
     store.put('flow', id, flow, flow.expiresAt);
+    if (notCohort) { cohortRefusal(res, flow); return; }
     if (flow.status === 'denied') { deny(res, flow); return; }
     res.redirect(303, `/auth/approve?flow=${encodeURIComponent(id)}`);
   });

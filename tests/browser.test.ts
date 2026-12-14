@@ -19,8 +19,13 @@ interface BrowserFixture {
   browse(path: string, fields?: Record<string, string>): Promise<Response>;
   jsonPost(path: string, payload: unknown): Promise<Response>;
 }
+// Raw Discord role ID standing in for the Mars 2027 role; it maps to no community role.
+const COHORT = '27';
+
+// `roles` is read live, so tests can change Discord roles between membership checks.
+// Unless `cohort` is false, the member also holds the required cohort role.
 async function fixture(t: TestContext, membership = true, roles: string[] = ['22', '99'],
-  resources: MarsResourceOptions = {}): Promise<BrowserFixture> {
+  resources: MarsResourceOptions = {}, cohort: { has: boolean } = { has: true }): Promise<BrowserFixture> {
   const dir = mkdtempSync(join(tmpdir(), 'mars-browser-'));
   const server = createServer();
   server.listen(0, '127.0.0.1');
@@ -30,18 +35,18 @@ async function fixture(t: TestContext, membership = true, roles: string[] = ['22
   const origin = `http://127.0.0.1:${address.port}`;
   const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: join(dir, 'auth.sqlite'),
     discordClientId: '1', discordClientSecret: 'fixture-secret', discordGuildId: '3', discordBotToken: 'fixture-bot',
-    roleMap: { '22': 'season:2022', '77': 'demo-reader' }, sessionTtl: 900 };
+    roleMap: { '22': 'season:2022', '77': 'demo-reader' }, requiredRoles: [COHORT, 'organizer'], sessionTtl: 900 };
   const fetchDiscord: typeof fetch = async (input, options) => {
     const url = String(input);
     if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'private-discord-token' });
     if (url === 'https://discord.com/api/v10/guilds/3/members/42') {
       assert.equal(new Headers(options?.headers).get('Authorization'), 'Bot fixture-bot');
-      return membership ? Response.json({ roles }) : new Response(null, { status: 404 });
+      return membership ? Response.json({ roles: cohort.has ? [COHORT, ...roles] : roles }) : new Response(null, { status: 404 });
     }
     assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer private-discord-token');
     if (url.endsWith('/users/@me')) return Response.json({ id: '42', username: 'Test Martian' });
     if (url.endsWith('/users/@me/guilds/3/member')) {
-      return membership ? Response.json({ roles }) : Response.json({ message: 'Not a member' }, { status: 404 });
+      return membership ? Response.json({ roles: cohort.has ? [COHORT, ...roles] : roles }) : Response.json({ message: 'Not a member' }, { status: 404 });
     }
     throw new Error('Unexpected Discord request');
   };
@@ -313,4 +318,70 @@ test('operator catalog snapshots are local to each app and retain native/tool au
   await assert.rejects(reader.client.readResource({ uri: join(root, 'notes', 'session.txt') }));
   const pathTool = await reader.client.callTool({ name: 'read_resource', arguments: { uri: join(root, 'notes', 'session.txt') } });
   assert.deepEqual(pathTool, missing);
+});
+
+async function oauthStart(f: BrowserFixture) {
+  const client = await (await f.jsonPost('/register', { client_name: 'Cohort test client', redirect_uris: ['http://127.0.0.1:4567/callback'],
+    token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'] })).json();
+  const verifier = 'b'.repeat(43);
+  const params = new URLSearchParams({ client_id: client.client_id, redirect_uri: 'http://127.0.0.1:4567/callback',
+    resource: f.config.resource, response_type: 'code', scope: 'mars.read', state: 'cohort-state',
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' });
+  const start = await f.browse(`/authorize?${params}`);
+  const callback = await discordCallback(f, await f.browse(start.headers.get('location')!));
+  return { client, verifier, callback };
+}
+
+test('members without the Mars 2027 role get a clear refusal for OAuth, device and web sign-in', async t => {
+  const cohort = { has: false };
+  const f = await fixture(t, true, ['22', '77'], {}, cohort);
+
+  const { callback } = await oauthStart(f);
+  assert.equal(callback.status, 403);
+  const page = await callback.text();
+  assert.match(page, /Mars 2027 members only/);
+  assert.match(page, /ask an organizer/);
+  const back = new URL(/href="([^"]+)"/.exec(page)![1]!.replaceAll('&amp;', '&'));
+  assert.equal(back.origin, 'http://127.0.0.1:4567');
+  assert.equal(back.searchParams.get('error'), 'access_denied');
+  assert.equal(back.searchParams.get('state'), 'cohort-state');
+
+  const device = await (await f.jsonPost('/auth/device', {})).json();
+  const verify = await f.browse('/auth/verify');
+  const deviceCallback = await discordCallback(f, await f.browse('/auth/verify', { ...fields(await verify.text()), user_code: device.user_code }));
+  assert.equal(deviceCallback.status, 403);
+  assert.match(await deviceCallback.text(), /Mars 2027 members only/);
+  assert.equal((await (await f.jsonPost('/auth/token', { device_code: device.device_code })).json()).error, 'access_denied');
+
+  const web = await f.browse('/auth/agents');
+  const state = new URL(web.headers.get('location')!).searchParams.get('state')!;
+  const webCallback = await f.browse(`/auth/discord/callback?${new URLSearchParams({ state, code: 'fixture-code' })}`);
+  assert.equal(webCallback.status, 403);
+  assert.match(await webCallback.text(), /Mars 2027 members only/);
+  assert.equal(webCallback.headers.getSetCookie().some(value => value.startsWith('mars_agents=')), false);
+});
+
+test('refresh stops renewing once the member loses the Mars 2027 role', async t => {
+  const cohort = { has: true };
+  const f = await fixture(t, true, ['22'], {}, cohort);
+  const { client, verifier, callback } = await oauthStart(f);
+  assert.equal(callback.status, 303);
+  const approval = await f.browse(callback.headers.get('location')!);
+  const approved = await f.browse('/auth/approve', { ...fields(await approval.text()), decision: 'approve' });
+  const code = new URL(approved.headers.get('location')!).searchParams.get('code')!;
+  const tokens = await (await f.browse('/token', { client_id: client.client_id, grant_type: 'authorization_code', code,
+    code_verifier: verifier, redirect_uri: 'http://127.0.0.1:4567/callback', resource: f.config.resource })).json() as OAuthTokens;
+  const refresh = (token: string) => f.browse('/token', { client_id: client.client_id, grant_type: 'refresh_token',
+    refresh_token: token, resource: f.config.resource });
+  const renewed = await refresh(tokens.refresh_token!);
+  assert.equal(renewed.status, 200);
+  const next = await renewed.json() as OAuthTokens;
+
+  cohort.has = false; // Still a guild member with other mapped roles, but no longer in the 2027 cohort.
+  const refused = await refresh(next.refresh_token!);
+  assert.equal(refused.status, 400);
+  assert.equal((await refused.json()).error, 'invalid_grant');
+  // The family is gone: restoring the role does not revive the old refresh token.
+  cohort.has = true;
+  assert.equal((await refresh(next.refresh_token!)).status, 400);
 });

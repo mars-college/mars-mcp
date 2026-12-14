@@ -4,6 +4,21 @@ import type { AuthConfig } from './auth-types.js';
 export const DISCORD_API = 'https://discord.com/api/v10';
 export const DiscordMember = z.object({ roles: z.array(z.string().regex(/^\d+$/)), pending: z.boolean().optional() });
 
+/** Mars 2027 (Discord role ID) or any role mapped to "organizer". */
+export const DEFAULT_REQUIRED_ROLES: readonly string[] = ['1530672526420738129', 'organizer'];
+
+/**
+ * Mars MCP access is for the current cohort. A member qualifies when they hold one of
+ * config.requiredRoles, each given either as a raw Discord role ID or as a community role
+ * name from DISCORD_ROLE_MAP. The implicit "member" role never qualifies on its own.
+ */
+export function hasRequiredRole(config: Pick<AuthConfig, 'roleMap' | 'requiredRoles'>, discordRoles: readonly string[]): boolean {
+  const required = config.requiredRoles?.length ? config.requiredRoles : DEFAULT_REQUIRED_ROLES;
+  const community = communityRoles(config.roleMap, [...discordRoles]);
+  return required.some(role => /^\d+$/.test(role) ? discordRoles.includes(role)
+    : role !== 'member' && role !== 'public' && community.includes(role));
+}
+
 export function communityRoles(roleMap: AuthConfig['roleMap'], roles: string[]): string[] {
   const mapped = new Set(['member']);
   for (const role of roles) if (Object.hasOwn(roleMap, role)) mapped.add(roleMap[role]!);

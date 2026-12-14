@@ -7,7 +7,7 @@ import { authRateLimit } from './auth-http.js';
 import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, Principal } from './auth-types.js';
 import type { AgentRecord } from './agent-store.js';
-import { communityRoles, fetchGuildMember } from './discord-membership.js';
+import { communityRoles, fetchGuildMember, hasRequiredRole } from './discord-membership.js';
 
 const ENROLL_TTL = 600;
 const TOKEN_TTL = 300;
@@ -131,7 +131,7 @@ export class AgentAuth {
     };
     checkReplay();
     const membership = agent.kind === 'member' ? await this.ownerMembership(agent.ownerId) : undefined;
-    if (membership === null) throw new AgentError(403, 'owner_not_member', 'The owner is no longer an accepted guild member.');
+    if (membership === null) throw new AgentError(403, 'owner_not_member', 'The owner is no longer an accepted guild member with a Mars 2027 or organizer role.');
     const roles = membership?.roles ?? agent.roles;
     const raw = `${TOKEN_PREFIX}${secret()}`;
     return this.store.transaction(() => {
@@ -200,7 +200,9 @@ export class AgentAuth {
   private async fetchMembership(id: string): Promise<Membership | null> {
     try {
       const member = await fetchGuildMember(this.fetchDiscord, this.config, id);
-      return member && { roles: communityRoles(this.config.roleMap, member.roles), checkedAt: Date.now() };
+      // Member agents act for their owner, so they stop when the owner loses the cohort role.
+      return member && hasRequiredRole(this.config, member.roles)
+        ? { roles: communityRoles(this.config.roleMap, member.roles), checkedAt: Date.now() } : null;
     } catch {
       throw new AgentError(503, 'discord_unavailable', 'Could not check the owner’s Discord membership.');
     }

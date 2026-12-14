@@ -31,7 +31,7 @@ async function fixture(t: TestContext, enabled = true) {
   const serviceToken = 'test-organizer-service-token';
   const config: AuthConfig = {
     issuer: origin, resource: `${origin}/mcp`, databasePath: ':memory:', sessionTtl: 900,
-    discordClientId: '1', discordClientSecret: 'test-client-secret', discordGuildId: '3', roleMap: { '7': 'organizer' },
+    discordClientId: '1', discordClientSecret: 'test-client-secret', discordGuildId: '3', roleMap: { '7': 'organizer' }, requiredRoles: ['27', 'organizer'],
     servicePrincipals: [{ name: 'fixture', tokenSha256: hash(serviceToken), roles: ['organizer'] }],
   };
   const store = new AuthStore(config.databasePath);
@@ -55,7 +55,7 @@ async function fixture(t: TestContext, enabled = true) {
     }
     const subject = new Headers(init?.headers).get('Authorization')?.replace(/^Bearer /, '');
     if (url.endsWith('/users/@me')) return Response.json({ id: subject, username: 'Test member' });
-    if (url.endsWith('/users/@me/guilds/3/member')) return Response.json({ roles: subject === organizer.subject ? ['7'] : [] });
+    if (url.endsWith('/users/@me/guilds/3/member')) return Response.json({ roles: subject === organizer.subject ? ['7'] : ['27'] });
     throw new Error('Unexpected Discord request');
   };
   app.use('/auth', browserAuthRouter(store, config, fetchDiscord, undefined, enabled));

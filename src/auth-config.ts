@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type { AuthConfig } from './auth-types.js';
 import { z } from 'zod';
 import { now } from './auth-store.js';
+import { DEFAULT_REQUIRED_ROLES } from './discord-membership.js';
 
 export const DEFAULT_REFRESH_TTL = 30 * 24 * 60 * 60;
 
@@ -31,6 +32,14 @@ export function loadAuthConfig(publicUrl: string): AuthConfig {
         || role === 'member' || role === 'public')) {
     throw new Error('DISCORD_ROLE_MAP must map numeric Discord role IDs to non-reserved community role names');
   }
+  const requiredRoles = process.env.AUTH_REQUIRED_ROLES?.trim()
+    ? [...new Set(process.env.AUTH_REQUIRED_ROLES.split(',').map(role => role.trim()).filter(Boolean))]
+    : [...DEFAULT_REQUIRED_ROLES];
+  const mappedNames = new Set(Object.values(roleMap as Record<string, string>));
+  if (!requiredRoles.length || requiredRoles.some(role => !/^\d+$/.test(role)
+      && (!/^[a-zA-Z0-9:_-]{1,80}$/.test(role) || role === 'member' || role === 'public' || !mappedNames.has(role)))) {
+    throw new Error('AUTH_REQUIRED_ROLES must list Discord role IDs or community role names from DISCORD_ROLE_MAP');
+  }
   const ttl = Number(process.env.AUTH_SESSION_TTL || '900');
   if (!Number.isInteger(ttl) || ttl < 60 || ttl > 900) {
     throw new Error('AUTH_SESSION_TTL must be 60..900 seconds');
@@ -48,6 +57,7 @@ export function loadAuthConfig(publicUrl: string): AuthConfig {
     discordGuildId: process.env.DISCORD_GUILD_ID || '',
     discordBotToken: process.env.DISCORD_BOT_TOKEN?.trim() || undefined,
     roleMap: roleMap as Record<string, string>,
+    requiredRoles,
     servicePrincipals: ServicePrincipals.parse(JSON.parse(process.env.MARS_SERVICE_PRINCIPALS || '[]')),
     sessionTtl: ttl,
     refreshTtl,

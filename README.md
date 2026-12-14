@@ -42,6 +42,8 @@ Find the client ID/secret under the application's OAuth2 settings. To copy the g
 DISCORD_ROLE_MAP={"123456789012345678":"demo-reader","234567890123456789":"organizer"}
 ```
 
+Mars MCP is for the current cohort: Discord sign-in (OAuth, device helper and the `/files`, `/agents` and `/extensions` pages), every OAuth refresh and every member-agent mint or PAT use require one of `AUTH_REQUIRED_ROLES` (comma-separated Discord role IDs or community role names; default `1530672526420738129,organizer`, i.e. the Mars 2027 role or any organizer role). Guild members without one see a "Mars 2027 members only" page, and losing the role ends refresh and member agents at the next membership check.
+
 Every accepted guild member gets `member`. Other roles are explicitly mapped; Discord display names are not used. Roles are exposed as `req.auth.extra.roles`, alongside `subject`, `username`, and `membershipAt`, and through `GET /auth/me`. They are not OAuth scopes: the only supported scope is `mars.read`.
 
 ### Service principals and integrations
@@ -406,7 +408,7 @@ Enrollment codes are single-use. A successful mint proof cannot be reused: sign 
 ## Credential lifetime and storage
 
 - Opaque Mars **user** access tokens expire at most `AUTH_SESSION_TTL` seconds after the live Discord membership check (default 900, range 60–900). Consent delay cannot extend that deadline.
-- OAuth refresh tokens rotate on each use and expire at `AUTH_REFRESH_TTL` seconds after the original code exchange (default 30 days). Each refresh checks Discord again and requires at least one mapped role in addition to the default `member` role. Device-helper and browser sessions do not refresh.
+- OAuth refresh tokens rotate on each use and expire at `AUTH_REFRESH_TTL` seconds after the original code exchange (default 30 days). Each refresh checks Discord again and requires one of `AUTH_REQUIRED_ROLES` (Mars 2027 or organizer by default). Device-helper and browser sessions do not refresh.
 - `/revoke` with a refresh token, or reuse of a rotated refresh token, invalidates that entire authorization, including its access tokens. Revoking an access token directly revokes just that token. If the server cannot be reached, deleting local credentials alone does not revoke them remotely.
 - Discord access/refresh tokens are never persisted or returned to clients. Mars access and refresh tokens, enrollment and authorization codes, device secrets, browser secrets, and upstream OAuth state are stored by hash, not raw credential value.
 - A private SQLite database persists client registrations, pending authorizations, hashed sessions, agent public keys and registration audit fields, and rate counters across restarts. Expired state is cleaned on startup/writes; audit entries are retained. Losing this database invalidates all registrations and sessions.

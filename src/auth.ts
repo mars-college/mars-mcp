@@ -10,7 +10,7 @@ import { AuthStore, hash, now, secret } from './auth-store.js';
 import type { AuthConfig, AuthorizationCode, LoginFlow, Principal, StoredAccess } from './auth-types.js';
 import { AgentAuth } from './agent-auth.js';
 import { DEFAULT_REFRESH_TTL } from './auth-config.js';
-import { communityRoles, fetchGuildMember } from './discord-membership.js';
+import { communityRoles, fetchGuildMember, hasRequiredRole } from './discord-membership.js';
 
 const DEVICE_CLIENT = 'mars-agent-helper';
 const SCOPE = 'mars.read';
@@ -148,15 +148,15 @@ export class MarsAuthProvider implements OAuthServerProvider {
     const member = await fetchGuildMember(this.fetchDiscord, this.config, family.identity.subject).catch(() => {
       throw new ServerError('Could not check Discord membership');
     });
-    const roles = member && communityRoles(this.config.roleMap, member.roles);
+    // Renewal re-checks the cohort gate, so losing the required role ends the grant.
+    const roles = member && hasRequiredRole(this.config, member.roles) ? communityRoles(this.config.roleMap, member.roles) : undefined;
     const membershipAt = now();
 
     const tokens = this.store.transaction(() => {
       // Another refresh or revocation can win while the Discord request is in flight.
       const current = this.activeRefresh(familyId, digest, client.client_id);
       if (!current) return undefined;
-      // The default "member" role alone does not qualify for renewal.
-      if (!roles || roles.length < 2) {
+      if (!roles) {
         this.store.delete('refresh-family', familyId);
         return undefined;
       }

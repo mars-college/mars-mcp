@@ -16,6 +16,8 @@ export interface AuthConfig {
   discordGuildId: string;
   discordBotToken?: string;
   roleMap: Record<string, string>;
+  /** Discord role IDs or community role names; holding any one grants access. Defaults to DEFAULT_REQUIRED_ROLES. */
+  requiredRoles?: string[];
   sessionTtl: number;
   refreshTtl?: number;
   servicePrincipals?: { name: string; tokenSha256: string; roles: string[] }[];

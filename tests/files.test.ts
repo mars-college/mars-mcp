@@ -55,10 +55,11 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
   const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: ':memory:',
-    discordClientId: '1', discordClientSecret: 'secret', discordGuildId: '3', sessionTtl: 900, roleMap: { '55': cohort },
+    discordClientId: '1', discordClientSecret: 'secret', discordGuildId: '3', sessionTtl: 900, roleMap: { '55': cohort }, requiredRoles: ['27'],
     servicePrincipals: [{ name: 'mars-agents', tokenSha256: digest(writer), roles: [cohort] },
       { name: 'reader', tokenSha256: digest(reader), roles: [cohort] }] };
-  let membership: string[] | null = ['55'];
+  // '27' stands in for the Mars 2027 Discord role that MCP sign-in requires.
+  let membership: string[] | null = ['27', '55'];
   const fetchDiscord: typeof fetch = async input => {
     const url = String(input);
     if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'test-discord-access' });
@@ -138,7 +139,11 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   assert.equal((await browse('/files/%2E%2E%2Fwelcome.md', cookie)).status, 404);
   assert.equal((await browse('/auth/me', cookie)).status, 401, 'browser cookie is not an MCP bearer');
 
-  membership = [];
+  membership = ['55'];
+  const notCohort = await login('/files');
+  assert.equal(notCohort.status, 403);
+  assert.match(await notCohort.text(), /Mars 2027 members only/);
+  membership = ['27'];
   const roleless = await login('//not-mars.invalid/external');
   assert.equal(roleless.headers.get('location'), '/files');
   const denied = await browse('/files/arrivals.csv/raw', roleless.headers.get('set-cookie')!.split(';')[0]);

@@ -14,6 +14,8 @@ import type { AuthConfig } from '../src/auth-types.js';
 const demoUri = 'mars://demo/role-gated';
 const ownerId = '42';
 const legacyToken = 'synthetic-legacy-service-token';
+// Raw Discord role ID required for access (the Mars 2027 role in production); it maps to no community role.
+const COHORT = '27';
 
 type Browser = (path: string, fields?: Record<string, string>) => Promise<Response>;
 
@@ -46,7 +48,7 @@ interface MintProof {
   signature: string;
 }
 
-async function fixture(t: TestContext, { roles = ['22'], bot = true }: { roles?: string[]; bot?: boolean } = {}): Promise<Fixture> {
+async function fixture(t: TestContext, { roles = [COHORT, '22'], bot = true }: { roles?: string[]; bot?: boolean } = {}): Promise<Fixture> {
   let time = Date.now();
   t.mock.method(Date, 'now', () => time);
   const advance = (milliseconds: number) => { time += milliseconds; };
@@ -61,7 +63,7 @@ async function fixture(t: TestContext, { roles = ['22'], bot = true }: { roles?:
     issuer: origin, resource: `${origin}/mcp`, databasePath: join(dir, 'auth.sqlite'),
     discordClientId: '1', discordClientSecret: 'fixture-secret', discordGuildId: '3',
     ...(bot ? { discordBotToken: 'fixture-bot-token' } : {}),
-    roleMap: { '22': 'demo-reader', '99': 'organizer' }, sessionTtl: 900,
+    roleMap: { '22': 'demo-reader', '99': 'organizer' }, requiredRoles: [COHORT, 'organizer'], sessionTtl: 900,
     servicePrincipals: [{ name: 'fixture', tokenSha256: createHash('sha256').update(legacyToken).digest('hex'), roles: ['demo-reader'] }],
   };
   const member = { present: true, roles: [...roles], botLookups: 0 };
@@ -359,7 +361,7 @@ test('member minting refreshes the Discord role snapshot after the 15-second cac
   const lookups = f.member.botLookups;
   assert.ok(lookups > 0, 'member permissions come from a Discord bot lookup');
 
-  f.member.roles = [];
+  f.member.roles = [COHORT];
   f.advance(14_000);
   const cachedBearer = await mint(f, tokenProof(f.origin, id, key), name, ['member', 'demo-reader']);
   await assertDemo(f, cachedBearer, true);
@@ -389,7 +391,7 @@ test('organizer-created service agents keep their assigned roles without refresh
   await assertDemo(f, legacyToken, true);
 
   // The same owner signed in as an ordinary member cannot revoke a service.
-  f.member.roles = [];
+  f.member.roles = [COHORT];
   const ordinary = f.browser();
   await login(f, ordinary);
   await register(ordinary, 'ordinary_member', 'member', 'pat');
@@ -424,7 +426,7 @@ test('member PATs are directly usable, recheck role permissions, and can be revo
   await login(f, browse);
   const pat = await register(browse, 'revocable_pat', 'member', 'pat');
   await assertDemo(f, pat, true);
-  f.member.roles = [];
+  f.member.roles = [COHORT];
   f.advance(16_000);
   await assertDemo(f, pat, false);
   await revoke(f, browse, await agentForm(browse, 'revoke'));
@@ -477,4 +479,20 @@ test('the Python/OpenSSL client enrolls a private key and mints a usable MCP bea
   assert.equal(subject, 'agent:finch@42');
   const token = (await cli(['token', '--agent-id', agentId])).trim();
   await assertDemo(f, token, true);
+});
+
+test('member agents stop working once the owner loses the Mars 2027 role', async t => {
+  const f = await fixture(t);
+  const browse = f.browser();
+  await login(f, browse);
+  const pat = await register(browse, 'cohort_pat', 'member', 'pat');
+  const key = agentKey();
+  const id = await enroll(f, enrollProof(f.origin, await register(browse, 'cohort_key'), 'cohort_key', key));
+  await assertDemo(f, pat, true);
+  f.member.roles = ['22']; // Still a guild member with a content role, but outside the cohort.
+  f.advance(16_000);
+  await expectStatus(f.rpc(pat), 401);
+  await expectStatus(f.jsonPost('/agents/token', tokenProof(f.origin, id, key)), 403);
+  // A non-cohort member cannot sign in to the agents page either (login expects a 303).
+  await assert.rejects(login(f, f.browser()), /403/);
 });
