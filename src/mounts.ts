@@ -46,7 +46,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     if (!config.discordBotToken || new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
     const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
-    if (fixture && (fixture.expiresAt > now() + 600 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
+    if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(createPublicKey(key)) || verifier && fixtureKey.equals(verifier))) throw new Error();
     const sources = settings.upstreams.map(source => {
       const url = parseExtensionUrl(source.url, true);
@@ -126,6 +126,12 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             const op = name.slice(source.prefix.length);
             const time = now();
             if (window && window.expiresAt <= time) return fail('Evaluation expired.');
+            if (window && !store.transaction(() => {
+              const key = hash(window.publicKey) + ':' + name;
+              if (store.get('eval-operation', key)) return false;
+              store.put('eval-operation', key, true, window.expiresAt);
+              return true;
+            })) return fail('Evaluation operation already used.');
             const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
               sub: window ? `eval:${hash(window.publicKey)}` : sub,
               name: window ? 'Evaluation fixture' : (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128),

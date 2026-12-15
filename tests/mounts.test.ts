@@ -46,11 +46,11 @@ test('trusted mounts require a current member and bind the exact requester, argu
     roleMap: { '10': 'mars-2027', '20': 'organizer' }, servicePrincipals: [
       { name: 'host', tokenSha256: hash(service), roles: ['mars-2027'] }, { name: 'untrusted', tokenSha256: hash('untrusted'), roles: ['organizer'] }] };
   let currentRoles = ['10'];
-  const start = async (enabled: boolean) => {
+  const start = async (enabled: boolean, lifetime = 480) => {
   const { app, store, provider, extensions, toolChanges } = createApp(config, { extensionsEnv: { MARS_EXTENSIONS_TIER: 'open' }, fetchDiscord: async input => {
     assert(String(input).endsWith(`/members/${user}`));
     return Response.json({ roles: currentRoles, user: { id: user, username: 'fixture' } });
-  }, mountsEnv: { ...(enabled && { MARS_MCP_EVAL: JSON.stringify({ expiresAt: now() + 300, memberId: user,
+  }, mountsEnv: { ...(enabled && { MARS_MCP_EVAL: JSON.stringify({ expiresAt: now() + lifetime, memberId: user,
     channelName: 'Guide', tokenSha256: hash(temporary), publicKey: fixture.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }) }),
     MARS_MCP_MOUNTS: JSON.stringify({
     privateKey: delegation.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
@@ -71,6 +71,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
   return { rpc, endpoint, provider };
   };
   t.after(() => upstream.close());
+  await assert.rejects(start(true, 481), /Invalid MCP mount/);
   const { rpc, endpoint, provider } = await start(true);
   const args = { name: 'Guide' };
   function proof(pair = bridge, input = args) {
@@ -97,6 +98,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
   const other = { name: 'Other' };
   assert((await rpc(temporary, { ...other, requesterProof: proof(fixture, other) })).isError);
   assert.equal((await rpc(temporary, { ...args, requesterProof: proof(fixture) })).content[0].text, 'created');
+  assert((await rpc(temporary, { ...args, requesterProof: proof(fixture) })).isError);
   assert.equal(calls.at(-1)?.role, 'member');
   assert.equal(calls.at(-1)?.via, 'eval');
   assert.match(calls.at(-1)!.sub, /^eval:/);
