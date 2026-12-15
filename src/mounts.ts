@@ -103,10 +103,21 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         (tool._meta?.['mcp/role'] !== 'organizer' || !service && roles.includes('organizer'));
       return {
         matches: name => !!find(name) && /^[a-z]+__[a-z][a-z0-9_]{0,44}$/.test(name),
-        async list() { return (await Promise.all(sources.map(source => source.list()))).flat().filter(allowed); },
+        async list() {
+          const tools = (await Promise.all(sources.map(source => source.list()))).flat().filter(allowed);
+          // OpenClaw revalidates the resolved tool after its requester hook.
+          // Keep upstream schemas strict and unchanged for every other client.
+          if (!service) return tools;
+          return tools.map(tool => ({ ...tool, inputSchema: {
+            ...tool.inputSchema, properties: { ...tool.inputSchema.properties, requesterProof: {
+              type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.',
+            } },
+          } }));
+        },
         async call(name, input, signal) {
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
           const source = find(name)!;
+          if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
           let sub: string;
           try {

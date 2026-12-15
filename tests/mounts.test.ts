@@ -28,7 +28,9 @@ test('trusted mounts require a current member and bind the exact requester, argu
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
-    if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'channel_create' : 'other', inputSchema: { type: 'object' }, annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };
+    if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'channel_create' : 'other',
+      inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
+      annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };
     if (method === 'tools/call') {
       assert.deepEqual(params.arguments, { name: 'Guide' });
       const [encoded, signature] = String(req.headers['x-mcp-delegation']).split('.');
@@ -79,7 +81,13 @@ test('trusted mounts require a current member and bind the exact requester, argu
       iat: now(), exp: now() + 30, jti: randomUUID() })).toString('base64url');
     return encoded + '.' + sign(null, Buffer.from(encoded), pair.privateKey).toString('base64url');
   }
-  assert.match(JSON.stringify((await rpc(service)).tools), /cable__channel_create/);
+  const schemaFor = async (token: string) => (await rpc(token)).tools.find((tool: { name: string }) => tool.name === 'cable__channel_create').inputSchema;
+  const bridgeSchema = await schemaFor(service);
+  assert.deepEqual(Object.keys(bridgeSchema.properties).sort(), ['name', 'requesterProof']);
+  assert.equal(bridgeSchema.properties.requesterProof.readOnly, true);
+  assert.deepEqual(bridgeSchema.required, ['name']);
+  assert.equal(bridgeSchema.additionalProperties, false);
+  assert.deepEqual(await schemaFor(temporary), bridgeSchema);
   assert.doesNotMatch(JSON.stringify((await rpc('untrusted')).tools), /cable__/);
   assert((await rpc(service, { ...args, senderId: user })).isError);
   const signed = { ...args, requesterProof: proof() };
@@ -107,6 +115,9 @@ test('trusted mounts require a current member and bind the exact requester, argu
   assert((await after(service, { ...args, requesterProof: proof(fixture) })).isError);
   assert.equal(calls.length, 3);
   const oauth = provider.issueAccess('member', { subject: user, guildId: '1', username: 'fixture', membershipAt: now(), roles: ['member', 'mars-2027'] }).access_token;
+  assert(!Object.hasOwn((await schemaFor(oauth)).properties, 'requesterProof'));
+  assert((await rpc(oauth, { ...args, requesterProof: proof() })).isError);
+  assert.equal(calls.length, 3);
   const visible = (await rpc(oauth)).tools.map((t: { name: string }) => t.name);
   assert(visible.includes('extension_submit') && visible.includes('cable__channel_create'));
   const events = await fetch(endpoint, { headers: { Authorization: `Bearer ${service}`, Accept: 'text/event-stream' }, signal: AbortSignal.timeout(4000) });
