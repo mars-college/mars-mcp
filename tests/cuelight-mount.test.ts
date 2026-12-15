@@ -41,8 +41,11 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
       const claims = JSON.parse(Buffer.from(encoded!, 'base64url').toString());
       assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
       calls.push(claims);
+      const page = Number(params.arguments.cursor?.slice('cursor-'.length) ?? 1);
       const data = params.name === 'play' ? { node: { name: 'QA screen' }, playing: true, assignedGeneration: 3,
-        mediaKind: 'file', mediaId: randomUUID(), url: screen.url } : { items: [{ name: 'QA screen' }] };
+        mediaKind: 'file', mediaId: randomUUID(), url: screen.url } : {
+        items: [{ name: page === 6 ? 'QA screen' : `Lobby ${page}` }], page: { nextCursor: `cursor-${page + 1}` },
+      };
       result = { content: [{ type: 'text', text: JSON.stringify(data) }] };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
@@ -101,12 +104,24 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   assert((await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
   assert((await rpc(evalToken, 'play', { ...input, node: 'Venue' }, fixture.privateKey)).isError);
   assert((await rpc(evalToken, 'play', { ...input, url: 'https://example.org/other' }, fixture.privateKey)).isError);
-  assert(!(await rpc(evalToken, 'list_nodes', {}, fixture.privateKey)).isError);
+  const listing = (cursor?: string) => rpc(evalToken, 'list_nodes', cursor ? { cursor } : {}, fixture.privateKey);
+  assert((await listing('cursor-6')).isError);
+  let page = JSON.parse((await listing()).content[0].text);
+  assert((await listing()).isError);
+  assert((await listing('cursor-6')).isError);
+  assert((await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
+  for (let i = 2; i <= 6; i++) {
+    const cursor = page.page.nextCursor;
+    page = JSON.parse((await listing(cursor)).content[0].text);
+    assert((await listing(cursor)).isError);
+  }
+  assert.equal(page.items[0].name, 'QA screen');
+  assert((await listing(page.page.nextCursor)).isError);
   assert(!(await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
   assert((await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2]?.role, 'member');
-  assert.equal(calls[2]?.sub, `eval:${hash(publicKey)}`);
+  assert.equal(calls.length, 8);
+  assert.equal(calls.at(-1)?.role, 'member');
+  assert.equal(calls.at(-1)?.sub, `eval:${hash(publicKey)}`);
   const receipt = store.get('eval-operation', `${hash(publicKey)}:cuelight__play`);
   assert.match(JSON.stringify(receipt), /"playing":true/);
   assert.doesNotMatch(JSON.stringify(receipt), /fixture.mp4/);

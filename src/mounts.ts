@@ -22,6 +22,13 @@ const discordId = z.string().regex(/^\d{17,20}$/);
 const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
   publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
   screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional() });
+// One listing may span pages. A continuation must consume the most recent
+// server-issued cursor, and stops at the target or the traversal bound.
+const maxScreenPages = 32;
+const screenPage = z.object({
+  items: z.array(z.object({ name: z.string() })),
+  page: z.object({ nextCursor: z.string().max(2048).nullish() }).optional(),
+});
 const playback = z.object({
   node: z.object({ name: z.literal('QA screen') }), playing: z.boolean(), mediaId: z.uuid(),
   mediaKind: z.literal('file'), assignedGeneration: z.int().positive(),
@@ -186,8 +193,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 !store.get<{ listed: boolean }>('eval-operation', `${hash(window.publicKey)}:cuelight__list_nodes`)?.listed) {
               return fail('List the QA screen first.');
             }
+            let page = 1;
             if (window && quota && !store.transaction(() => {
-              if (store.get('eval-operation', quota)) return false;
+              const previous = store.get<true | { page: number; next?: string }>('eval-operation', quota);
+              if (window.screen && name === 'cuelight__list_nodes') {
+                if (!previous) {
+                  if (args.cursor !== undefined) return false;
+                } else {
+                  if (previous === true || !previous.next || previous.page >= maxScreenPages ||
+                      typeof args.cursor !== 'string' || hash(args.cursor) !== previous.next) return false;
+                  page = previous.page + 1;
+                }
+              } else if (previous) return false;
               store.put('eval-operation', quota, receipt ?? true, window.expiresAt);
               return true;
             })) return fail('Evaluation operation already used.');
@@ -204,10 +221,15 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
             if (window?.screen && quota && !result.isError && result.content[0]?.type === 'text') {
               const data = JSON.parse(result.content[0].text);
-              const verified = name === 'cuelight__play' ? playback.parse(data) : { listed: z.object({
-                items: z.array(z.object({ name: z.string() })),
-              }).parse(data).items.some(item => item.name === 'QA screen') };
-              store.put('eval-operation', quota, { correlation: jti, ...verified }, window.expiresAt);
+              if (name === 'cuelight__play') {
+                store.put('eval-operation', quota, { correlation: jti, ...playback.parse(data) }, window.expiresAt);
+              } else {
+                const nodes = screenPage.parse(data);
+                const listed = nodes.items.some(item => item.name === 'QA screen');
+                const cursor = nodes.page?.nextCursor;
+                const next = !listed && cursor ? hash(cursor) : undefined;
+                store.put('eval-operation', quota, { correlation: jti, listed, page, next }, window.expiresAt);
+              }
             }
             if (window && quota && receipt && result.isError && result.content[0]?.type === 'text') {
               const duplicate = /^Channel already exists at number (\d+)$/.exec(result.content[0].text);
