@@ -19,7 +19,7 @@ const discordId = z.string().regex(/^\d{17,20}$/);
 // A short-lived fixture can test the actual mount but can never speak as a
 // member. Membership is checked live, attribution is a separate eval actor.
 const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  publicKey: z.string(), memberId: discordId, expiresAt: z.int(), channelName: z.string().trim().min(1).max(100) });
+  publicKey: z.string(), memberId: discordId, expiresAt: z.int() });
 const attestation = z.strictObject({ type: z.literal('mcp-requester-v1'), sub: discordId, op: z.string(),
   hash: z.string(), iat: z.int(), exp: z.int(), jti: z.uuid() });
 interface MountedTools {
@@ -122,9 +122,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           let sub: string;
           try {
             sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args) : user.data!;
-            if (window && (sub !== window.memberId || window.expiresAt <= now() ||
-                !(name === 'cable__channels' && !Object.keys(args).length ||
-                  name === 'cable__channel_create' && args.name === window.channelName && Object.keys(args).length === 1))) throw new Error();
+            if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
           try {
             const member = await fetchGuildMember(discord, config, sub);
@@ -137,21 +135,31 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             const op = name.slice(source.prefix.length);
             const time = now();
             if (window && window.expiresAt <= time) return fail('Evaluation expired.');
-            if (window && !store.transaction(() => {
-              const key = hash(window.publicKey) + ':' + name;
-              if (store.get('eval-operation', key)) return false;
-              store.put('eval-operation', key, true, window.expiresAt);
+            const jti = randomUUID();
+            const receipt = window && name === 'cable__channel_create' ? {
+              correlation: jti, name: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : null,
+              optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
+            } : undefined;
+            const quota = window && hash(window.publicKey) + ':' + name;
+            if (window && quota && !store.transaction(() => {
+              if (store.get('eval-operation', quota)) return false;
+              store.put('eval-operation', quota, receipt ?? true, window.expiresAt);
               return true;
             })) return fail('Evaluation operation already used.');
             const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
               sub: window ? `eval:${hash(window.publicKey)}` : sub,
               name: window ? 'Evaluation fixture' : (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128),
               via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: organizer ? 'organizer' : 'member',
-              iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti: randomUUID(), op, hash: hash(JSON.stringify(args)) };
+              iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti, op, hash: hash(JSON.stringify(args)) };
             const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
             const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
-            return await remoteExtension(source.url, { ...source.options, signal, timeoutMs: 30_000,
+            const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: 30_000,
               mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+            if (window && quota && receipt && result.isError && result.content[0]?.type === 'text') {
+              const duplicate = /^Channel already exists at number (\d+)$/.exec(result.content[0].text);
+              if (duplicate) store.put('eval-operation', quota, { ...receipt, duplicate: Number(duplicate[1]) }, window.expiresAt);
+            }
+            return result;
           } catch { return fail('Could not verify membership or reach the mounted tool.'); }
         },
       };

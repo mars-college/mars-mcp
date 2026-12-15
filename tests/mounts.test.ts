@@ -16,7 +16,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
   const bearer = secret();
   const user = '123456789012345678';
   const service = secret();
-  const calls: { sub: string; op: string; aud: string; hash: string; role: string; via: string }[] = [];
+  const calls: { sub: string; op: string; aud: string; hash: string; role: string; via: string; jti: string }[] = [];
   let offline = false;
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
   const upstream = createServer(async (req, res) => {
@@ -29,14 +29,18 @@ test('trusted mounts require a current member and bind the exact requester, argu
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
     if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'channel_create' : 'other',
-      inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'], additionalProperties: false },
+      inputSchema: { type: 'object', properties: { name: { type: 'string' }, number: { type: 'integer' },
+        description: { type: 'string' } }, required: ['name'], additionalProperties: false },
       annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };
     if (method === 'tools/call') {
-      assert.deepEqual(params.arguments, { name: 'Guide' });
+      assert.equal(params.name, 'channel_create');
+      assert(!Object.hasOwn(params.arguments, 'requesterProof'));
       const [encoded, signature] = String(req.headers['x-mcp-delegation']).split('.');
       assert(verify(null, Buffer.from(encoded!), delegation.publicKey, Buffer.from(signature!, 'base64url')));
       calls.push(JSON.parse(Buffer.from(encoded!, 'base64url').toString()));
-      result = { content: [{ type: 'text', text: 'created' }] };
+      result = params.arguments.name === 'DooM tv'
+        ? { isError: true, content: [{ type: 'text', text: 'Channel already exists at number 66' }] }
+        : { content: [{ type: 'text', text: 'created' }] };
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   }).listen(0, '127.0.0.1');
@@ -53,7 +57,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
     assert(String(input).endsWith(`/members/${user}`));
     return Response.json({ roles: currentRoles, user: { id: user, username: 'fixture' } });
   }, mountsEnv: { ...(enabled && { MARS_MCP_EVAL: JSON.stringify({ expiresAt: now() + lifetime, memberId: user,
-    channelName: 'Guide', tokenSha256: hash(temporary), publicKey: fixture.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }) }),
+    tokenSha256: hash(temporary), publicKey: fixture.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }) }),
     MARS_MCP_MOUNTS: JSON.stringify({
     privateKey: delegation.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
     bridge: { service: 'host', publicKey: bridge.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') },
@@ -70,11 +74,11 @@ test('trusted mounts require a current member and bind the exact requester, argu
     if (response.status !== 200) return response.status;
     return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result;
   };
-  return { rpc, endpoint, provider };
+  return { rpc, endpoint, provider, store };
   };
   t.after(() => upstream.close());
   await assert.rejects(start(true, 481), /Invalid MCP mount/);
-  const { rpc, endpoint, provider } = await start(true);
+  const { rpc, endpoint, provider, store } = await start(true);
   const args = { name: 'Guide' };
   function proof(pair = bridge, input = args) {
     const encoded = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', sub: user, op: 'cable__channel_create', hash: hash(JSON.stringify(input)),
@@ -83,7 +87,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
   }
   const schemaFor = async (token: string) => (await rpc(token)).tools.find((tool: { name: string }) => tool.name === 'cable__channel_create').inputSchema;
   const bridgeSchema = await schemaFor(service);
-  assert.deepEqual(Object.keys(bridgeSchema.properties).sort(), ['name', 'requesterProof']);
+  assert.deepEqual(Object.keys(bridgeSchema.properties).sort(), ['description', 'name', 'number', 'requesterProof']);
   assert.equal(bridgeSchema.properties.requesterProof.readOnly, true);
   assert.deepEqual(bridgeSchema.required, ['name']);
   assert.equal(bridgeSchema.additionalProperties, false);
@@ -103,9 +107,12 @@ test('trusted mounts require a current member and bind the exact requester, argu
   assert.deepEqual((await rpc(temporary)).tools.map((t: { name: string }) => t.name), ['cable__channel_create']);
   assert((await rpc(temporary, { ...args, requesterProof: proof() })).isError);
   assert((await rpc(service, { ...args, requesterProof: proof(fixture) })).isError);
-  const other = { name: 'Other' };
-  assert((await rpc(temporary, { ...other, requesterProof: proof(fixture, other) })).isError);
-  assert.equal((await rpc(temporary, { ...args, requesterProof: proof(fixture) })).content[0].text, 'created');
+  const other = { name: 'Community TV', number: 6, description: 'show details' };
+  assert.equal((await rpc(temporary, { ...other, requesterProof: proof(fixture, other) })).content[0].text, 'created');
+  assert.equal(calls.at(-1)?.hash, hash(JSON.stringify(other)));
+  const receiptKey = hash(fixture.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url')) + ':cable__channel_create';
+  const receipt = store.get('eval-operation', receiptKey);
+  assert.deepEqual(receipt, { correlation: calls.at(-1)?.jti, name: 'Community TV', optionKeys: ['number', 'description'] });
   assert((await rpc(temporary, { ...args, requesterProof: proof(fixture) })).isError);
   assert.equal(calls.at(-1)?.role, 'member');
   assert.equal(calls.at(-1)?.via, 'eval');
@@ -120,6 +127,14 @@ test('trusted mounts require a current member and bind the exact requester, argu
   assert.equal(calls.length, 3);
   const visible = (await rpc(oauth)).tools.map((t: { name: string }) => t.name);
   assert(visible.includes('extension_submit') && visible.includes('cable__channel_create'));
+  const duplicate = await start(true);
+  const existing = { name: 'DooM tv' };
+  assert((await duplicate.rpc(temporary, { ...existing, requesterProof: proof(fixture, existing) })).isError);
+  assert.deepEqual(duplicate.store.get('eval-operation', receiptKey), {
+    correlation: calls.at(-1)?.jti, name: 'DooM tv', optionKeys: [], duplicate: 66,
+  });
+  assert.equal((await duplicate.rpc(temporary, { ...args, requesterProof: proof(fixture) })).content[0].text,
+    'Evaluation operation already used.');
   const events = await fetch(endpoint, { headers: { Authorization: `Bearer ${service}`, Accept: 'text/event-stream' }, signal: AbortSignal.timeout(4000) });
   assert.equal(events.status, 200);
   const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
