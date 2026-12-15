@@ -15,8 +15,11 @@ export class McpToolChanges {
   private timer?: NodeJS.Timeout;
   private closed = false;
 
-  listen(req: Request, res: Response): void {
-    const actor = req.auth && extensionActor(req.auth);
+  private readonly mounted = new Map<Response, () => Promise<unknown>>();
+
+  listen(req: Request, res: Response, refresh?: () => Promise<unknown>): void {
+    const subject = req.auth?.extra?.subject;
+    const actor = refresh && typeof subject === 'string' ? { subject } : req.auth && extensionActor(req.auth);
     if (!actor || req.method !== 'GET') {
       res.status(405).set('Allow', 'POST').end();
       return;
@@ -39,9 +42,14 @@ export class McpToolChanges {
     if (expires === undefined || expires <= now()) { res.sendStatus(401); return; }
 
     this.streams.set(res, expires);
+    if (refresh) {
+      this.mounted.set(res, refresh);
+      void refresh();
+    }
     this.members.set(actor.subject, count + 1);
     res.once('close', () => {
       this.streams.delete(res);
+      this.mounted.delete(res);
       const remaining = this.members.get(actor.subject)! - 1;
       if (remaining) this.members.set(actor.subject, remaining);
       else this.members.delete(actor.subject);
@@ -50,7 +58,12 @@ export class McpToolChanges {
         this.timer = undefined;
       }
     });
-    this.timer ??= setInterval(() => this.broadcast(HEARTBEAT), 10_000).unref();
+    this.timer ??= setInterval(() => {
+      this.broadcast(HEARTBEAT);
+      // Mount caches and in-flight requests are shared across all listeners.
+      const refresh = this.mounted.values().next().value;
+      if (refresh) void refresh();
+    }, 10_000).unref();
     res.status(200).set({ 'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store, no-cache, no-transform', 'X-Accel-Buffering': 'no' });
     // Invalidate on reconnect too. A change could have fallen in the gap and

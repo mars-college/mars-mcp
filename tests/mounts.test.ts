@@ -10,20 +10,25 @@ import type { AuthConfig } from '../src/auth-types.js';
 
 test('trusted mounts require a current member and bind the exact requester, arguments and audience', async t => {
   const bridge = generateKeyPairSync('ed25519');
+  const fixture = generateKeyPairSync('ed25519');
+  const temporary = secret();
   const delegation = generateKeyPairSync('ed25519');
   const bearer = secret();
   const user = '123456789012345678';
   const service = secret();
-  const calls: { sub: string; op: string; aud: string; hash: string; role: string }[] = [];
+  const calls: { sub: string; op: string; aud: string; hash: string; role: string; via: string }[] = [];
+  let offline = false;
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: Date.now() });
   const upstream = createServer(async (req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${bearer}`);
     let body = '';
     for await (const chunk of req) body += chunk;
     const { id, method, params } = JSON.parse(body);
+    if (offline) { res.writeHead(503).end(); return; }
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
-    if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'create' : 'list', inputSchema: { type: 'object' }, annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };
+    if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'channel_create' : 'other', inputSchema: { type: 'object' }, annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };
     if (method === 'tools/call') {
       assert.deepEqual(params.arguments, { name: 'Guide' });
       const [encoded, signature] = String(req.headers['x-mcp-delegation']).split('.');
@@ -41,30 +46,39 @@ test('trusted mounts require a current member and bind the exact requester, argu
     roleMap: { '10': 'mars-2027', '20': 'organizer' }, servicePrincipals: [
       { name: 'host', tokenSha256: hash(service), roles: ['mars-2027'] }, { name: 'untrusted', tokenSha256: hash('untrusted'), roles: ['organizer'] }] };
   let currentRoles = ['10'];
-  const { app, store } = createApp(config, { fetchDiscord: async input => {
+  const start = async (enabled: boolean) => {
+  const { app, store, provider, extensions, toolChanges } = createApp(config, { extensionsEnv: { MARS_EXTENSIONS_TIER: 'open' }, fetchDiscord: async input => {
     assert(String(input).endsWith(`/members/${user}`));
     return Response.json({ roles: currentRoles, user: { id: user, username: 'fixture' } });
-  }, mountsEnv: { MARS_MCP_MOUNTS: JSON.stringify({
+  }, mountsEnv: { ...(enabled && { MARS_MCP_EVAL: JSON.stringify({ expiresAt: now() + 300, memberId: user,
+    channelName: 'Guide', tokenSha256: hash(temporary), publicKey: fixture.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') }) }),
+    MARS_MCP_MOUNTS: JSON.stringify({
     privateKey: delegation.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
     bridge: { service: 'host', publicKey: bridge.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url') },
     upstreams: [{ prefix: 'cable', bearer, url }],
   }) } });
   const server = createServer(app).listen(0, '127.0.0.1'); await once(server, 'listening');
   const bound = server.address(); assert(bound && typeof bound !== 'string');
-  t.after(() => { upstream.close(); server.close(); store.close(); });
-  async function rpc(token: string, args?: object) {
-    const response = await fetch(`http://127.0.0.1:${bound.port}/mcp`, { method: 'POST', headers: {
+  t.after(async () => { toolChanges?.close(); await extensions?.close(); server.closeAllConnections(); server.close(); store.close(); });
+  const endpoint = `http://127.0.0.1:${bound.port}/mcp`;
+  const rpc = async (token: string, args?: object) => {
+    const response = await fetch(endpoint, { method: 'POST', headers: {
       Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: args ? 'tools/call' : 'tools/list', params: args ? { name: 'cable__create', arguments: args } : {} }) });
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: args ? 'tools/call' : 'tools/list', params: args ? { name: 'cable__channel_create', arguments: args } : {} }) });
+    if (response.status !== 200) return response.status;
     return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result;
-  }
+  };
+  return { rpc, endpoint, provider };
+  };
+  t.after(() => upstream.close());
+  const { rpc, endpoint, provider } = await start(true);
   const args = { name: 'Guide' };
-  function proof() {
-    const encoded = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', sub: user, op: 'cable__create', hash: hash(JSON.stringify(args)),
+  function proof(pair = bridge, input = args) {
+    const encoded = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', sub: user, op: 'cable__channel_create', hash: hash(JSON.stringify(input)),
       iat: now(), exp: now() + 30, jti: randomUUID() })).toString('base64url');
-    return encoded + '.' + sign(null, Buffer.from(encoded), bridge.privateKey).toString('base64url');
+    return encoded + '.' + sign(null, Buffer.from(encoded), pair.privateKey).toString('base64url');
   }
-  assert.match(JSON.stringify((await rpc(service)).tools), /cable__create/);
+  assert.match(JSON.stringify((await rpc(service)).tools), /cable__channel_create/);
   assert.doesNotMatch(JSON.stringify((await rpc('untrusted')).tools), /cable__/);
   assert((await rpc(service, { ...args, senderId: user })).isError);
   const signed = { ...args, requesterProof: proof() };
@@ -75,5 +89,37 @@ test('trusted mounts require a current member and bind the exact requester, argu
   assert((await rpc(service, { ...args, requesterProof: proof() })).isError);
   currentRoles = ['20'];
   assert.equal((await rpc(service, { ...args, requesterProof: proof() })).content[0].text, 'created');
-  assert.deepEqual(calls.map(row => [row.role, row.sub, row.op, row.aud, row.hash]), ['member', 'organizer'].map(role => [role, user, 'create', url, hash(JSON.stringify(args))]));
+  assert.deepEqual(calls.map(row => [row.role, row.sub, row.op, row.aud, row.hash]), ['member', 'organizer'].map(role => [role, user, 'channel_create', url, hash(JSON.stringify(args))]));
+  currentRoles = ['10','20'];
+  assert.deepEqual((await rpc(temporary)).tools.map((t: { name: string }) => t.name), ['cable__channel_create']);
+  assert((await rpc(temporary, { ...args, requesterProof: proof() })).isError);
+  assert((await rpc(service, { ...args, requesterProof: proof(fixture) })).isError);
+  const other = { name: 'Other' };
+  assert((await rpc(temporary, { ...other, requesterProof: proof(fixture, other) })).isError);
+  assert.equal((await rpc(temporary, { ...args, requesterProof: proof(fixture) })).content[0].text, 'created');
+  assert.equal(calls.at(-1)?.role, 'member');
+  assert.equal(calls.at(-1)?.via, 'eval');
+  assert.match(calls.at(-1)!.sub, /^eval:/);
+  const { rpc: after } = await start(false);
+  assert.equal(await after(temporary, { ...args, requesterProof: proof(fixture) }), 401);
+  assert((await after(service, { ...args, requesterProof: proof(fixture) })).isError);
+  assert.equal(calls.length, 3);
+  const oauth = provider.issueAccess('member', { subject: user, guildId: '1', username: 'fixture', membershipAt: now(), roles: ['member', 'mars-2027'] }).access_token;
+  const visible = (await rpc(oauth)).tools.map((t: { name: string }) => t.name);
+  assert(visible.includes('extension_submit') && visible.includes('cable__channel_create'));
+  const events = await fetch(endpoint, { headers: { Authorization: `Bearer ${service}`, Accept: 'text/event-stream' }, signal: AbortSignal.timeout(4000) });
+  assert.equal(events.status, 200);
+  const reader = events.body!.pipeThrough(new TextDecoderStream()).getReader();
+  assert.match((await reader.read()).value!, /list_changed/);
+  offline = true;
+  t.mock.timers.tick(40_000);
+  let notification = '';
+  while (!notification.includes('list_changed')) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    notification += chunk.value;
+  }
+  await reader.cancel();
+  const degraded = (await rpc(oauth)).tools.map((t: { name: string }) => t.name);
+  assert(degraded.includes('extension_submit') && !degraded.includes('cable__channel_create'));
 });

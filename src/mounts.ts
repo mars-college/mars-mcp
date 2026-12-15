@@ -1,4 +1,4 @@
-import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
+import { createPrivateKey, createPublicKey, randomUUID, sign, verify, type KeyObject } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -16,6 +16,10 @@ const configSchema = z.strictObject({
     bearer: z.string().regex(/^[\w-]{43,128}$/), caFile: z.string().optional() })).min(1).max(2),
 });
 const discordId = z.string().regex(/^\d{17,20}$/);
+// A short-lived fixture can test the actual mount but can never speak as a
+// member. Membership is checked live, attribution is a separate eval actor.
+const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  publicKey: z.string(), memberId: discordId, expiresAt: z.int(), channelName: z.string().trim().min(1).max(100) });
 const attestation = z.strictObject({ type: z.literal('mcp-requester-v1'), sub: discordId, op: z.string(),
   hash: z.string(), iat: z.int(), exp: z.int(), jti: z.uuid() });
 interface MountedTools {
@@ -23,7 +27,10 @@ interface MountedTools {
   list(): Promise<Tool[]>;
   call(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult>;
 }
-export interface Mounts { forPrincipal(auth: AuthInfo): MountedTools | undefined }
+export interface Mounts {
+  forPrincipal(auth: AuthInfo): MountedTools | undefined;
+  evaluation(header: string | undefined): MountedTools | undefined;
+}
 
 // A community submission can never supply this configuration, receive a real
 // Discord subject or select an address for a first-party request.
@@ -37,6 +44,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     const verifier = bridge && createPublicKey({ key: Buffer.from(bridge.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (key.asymmetricKeyType !== 'ed25519' || verifier && verifier.asymmetricKeyType !== 'ed25519') throw new Error();
     if (!config.discordBotToken || new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
+    const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
+    const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
+    if (fixture && (fixture.expiresAt > now() + 600 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
+        fixtureKey.equals(createPublicKey(key)) || verifier && fixtureKey.equals(verifier))) throw new Error();
     const sources = settings.upstreams.map(source => {
       const url = parseExtensionUrl(source.url, true);
       if (new URL(url).search) throw new Error();
@@ -50,20 +61,23 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         if (Date.now() < until) return cached;
         pending ??= remoteExtension(url, options, remote => remote.list()).then(tools => {
           const next = tools.map(tool => ({ ...tool, name: prefix + tool.name }));
-          if (until && JSON.stringify(cached) !== JSON.stringify(next)) changed();
+          const notify = until && JSON.stringify(cached) !== JSON.stringify(next);
           cached = next;
           until = Date.now() + 30_000;
+          if (notify) changed();
           return cached;
         }, () => {
           until = Date.now() + 5000;
-          if (cached.length) changed();
-          return cached = [];
+          const notify = cached.length;
+          cached = [];
+          if (notify) changed();
+          return cached;
         }).finally(() => { pending = undefined; });
         return pending;
       }
       return { prefix, url, options, list };
     });
-    function requester(proof: unknown, name: string, args: Record<string, unknown>): string {
+    function requester(verifier: KeyObject | undefined, proof: unknown, name: string, args: Record<string, unknown>): string {
       if (!verifier || typeof proof !== 'string' || proof.length > 2048) throw new Error();
       const parts = proof.split('.');
       if (parts.length !== 2 || !verify(null, Buffer.from(parts[0]!), verifier, Buffer.from(parts[1]!, 'base64url'))) throw new Error();
@@ -77,15 +91,16 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       });
       return data.sub;
     }
-    return { forPrincipal(auth) {
+    function tools(auth: AuthInfo, window?: z.output<typeof evalWindow>): MountedTools | undefined {
       const { subject, ownerId, roles } = auth.extra ?? {};
       const service = isServicePrincipal(auth);
       if (!Array.isArray(roles) || !(roles.includes('mars-2027') || roles.includes('organizer'))) return;
-      if (service && (!bridge || subject !== `service:${bridge.service}` || auth.clientId !== subject)) return;
+      if (service && !window && (!bridge || subject !== `service:${bridge.service}` || auth.clientId !== subject)) return;
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const allowed = (tool: Tool) => tool._meta?.['mcp/role'] !== 'organizer' || !service && roles.includes('organizer');
+      const allowed = (tool: Tool) => (!window || tool.name === 'cable__channels' || tool.name === 'cable__channel_create') &&
+        (tool._meta?.['mcp/role'] !== 'organizer' || !service && roles.includes('organizer'));
       return {
         matches: name => !!find(name) && /^[a-z]+__[a-z][a-z0-9_]{0,44}$/.test(name),
         async list() { return (await Promise.all(sources.map(source => source.list()))).flat().filter(allowed); },
@@ -95,22 +110,27 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           const { requesterProof, ...args } = input;
           let sub: string;
           try {
-            sub = service ? requester(requesterProof, name, args) : user.data!;
+            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args) : user.data!;
+            if (window && (sub !== window.memberId || window.expiresAt <= now() ||
+                !(name === 'cable__channels' && !Object.keys(args).length ||
+                  name === 'cable__channel_create' && args.name === window.channelName && Object.keys(args).length === 1))) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
           try {
             const member = await fetchGuildMember(discord, config, sub);
             if (!member || member.user?.id !== sub) return fail('Membership required.');
             const current = communityRoles(config.roleMap, member.roles);
-            const organizer = current.includes('organizer') && (service || roles.includes('organizer'));
+            const organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
             if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
             if (!(await source.list()).some(tool => tool.name === name && allowed(tool))) return fail('Tool unavailable.');
-            const preferred = people.permits(auth) ? await people.lookup(member.user.username) : null;
+            const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
             const op = name.slice(source.prefix.length);
             const time = now();
-            const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url, sub,
-              name: (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128),
-              via: service ? subject : ownerId ? 'member-agent' : 'oauth', role: organizer ? 'organizer' : 'member',
-              iat: time, exp: time + 45, jti: randomUUID(), op, hash: hash(JSON.stringify(args)) };
+            if (window && window.expiresAt <= time) return fail('Evaluation expired.');
+            const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
+              sub: window ? `eval:${hash(window.publicKey)}` : sub,
+              name: window ? 'Evaluation fixture' : (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128),
+              via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: organizer ? 'organizer' : 'member',
+              iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti: randomUUID(), op, hash: hash(JSON.stringify(args)) };
             const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
             const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
             return await remoteExtension(source.url, { ...source.options, signal, timeoutMs: 30_000,
@@ -118,6 +138,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           } catch { return fail('Could not verify membership or reach the mounted tool.'); }
         },
       };
+    }
+    return { forPrincipal: auth => tools(auth), evaluation(header) {
+      if (!fixture || fixture.expiresAt <= now() || !header?.startsWith('Bearer ') || hash(header.slice(7)) !== fixture.tokenSha256) return;
+      return tools({ token: '', clientId: 'service:eval', scopes: [], extra: { subject: 'service:eval', roles: ['mars-2027'] } }, fixture);
     } };
-  } catch { throw new Error('Invalid MARS_MCP_MOUNTS configuration'); }
+  } catch { throw new Error('Invalid MCP mount configuration'); }
 }

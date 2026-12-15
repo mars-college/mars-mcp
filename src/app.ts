@@ -1,5 +1,6 @@
 import express, { type ErrorRequestHandler } from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { createOAuthMetadata, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
@@ -129,20 +130,35 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   }
   const parseJson = express.json({ limit: avatars ? '1536kb' : '1mb' });
   const mcpRate = authRateLimit(store, 'mcp', 300);
-  app.post('/mcp', mcpRate, bearer, parseJson, async (req, res) => {
+  const authenticate: express.RequestHandler = (req, res, next) => {
+    if (['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '') &&
+        !req.headers.origin && !req.headers.forwarded && !req.headers['x-forwarded-for']) {
+      const fixture = mounts?.evaluation(req.headers.authorization);
+      if (fixture) { res.locals.fixture = fixture; next(); return; }
+    }
+    return bearer(req, res, next);
+  };
+  app.post('/mcp', mcpRate, authenticate, parseJson, async (req, res) => {
     const server = new McpServer({ name: SERVICE, version: VERSION }, {
       capabilities: { tools: {} }, maxToolInputElements: 1024,
     });
-    registerMarsTools(server);
-    registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
-    if (files) registerFileTools(server, req.auth!, files);
-    registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
-    if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
-    registerCalendarWrites(server, req.auth!, writeCalendar);
-    registerDriveTools(server, req.auth!, drive);
-    if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
-    registerPeopleNames(server, req.auth!, peopleNames);
-    const transport = extensions || mounts
+    const fixture = res.locals.fixture;
+    if (fixture) {
+      server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await fixture.list() }));
+      server.server.setRequestHandler(CallToolRequestSchema, ({ params }, extra) =>
+        fixture.call(params.name, params.arguments ?? {}, extra.signal));
+    } else {
+      registerMarsTools(server);
+      registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
+      if (files) registerFileTools(server, req.auth!, files);
+      registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
+      if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
+      registerCalendarWrites(server, req.auth!, writeCalendar);
+      registerDriveTools(server, req.auth!, drive);
+      if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
+      registerPeopleNames(server, req.auth!, peopleNames);
+    }
+    const transport = !fixture && (extensions || mounts)
       ? extensionsTransport(server, req.auth!, extensions, req.body, mounts)
       : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
@@ -162,7 +178,9 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0',
       error: { code: -32000, message: 'Method not allowed: server runs stateless' }, id: null });
   };
-  app.get('/mcp', bearer, toolChanges ? (req, res) => { toolChanges.listen(req, res); } : methodNotAllowed);
+  app.get('/mcp', bearer, toolChanges ? (req, res) => {
+    toolChanges.listen(req, res, mounts?.forPrincipal(req.auth!)?.list);
+  } : methodNotAllowed);
   app.delete('/mcp', bearer, methodNotAllowed);
 
   app.use((_req, res) => {
