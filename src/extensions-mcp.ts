@@ -3,13 +3,12 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { JSONRPCMessage, RequestId } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { extensionActor, extensionAlias, ExtensionError, extensionSubmission, extensionToolName, type Extensions } from './extensions.js';
+import { extensionActor, extensionAlias, ExtensionError, extensionSubmission, extensionToolName, type Extensions, type ExtensionActor } from './extensions.js';
+import type { Mounts } from './mounts.js';
 
 const argsSchema = z.object({}).passthrough().optional();
 
-export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions, body: unknown): StreamableHTTPServerTransport {
-  const actor = extensionActor(auth);
-  if (!actor) return new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+function registerCommunity(server: McpServer, auth: AuthInfo, extensions: Extensions, actor: ExtensionActor) {
 
   server.registerTool('extension_submit', {
     description: 'Submit a hosted Streamable HTTP MCP server for the Mars community. Check its status with extensions_list or on /extensions.',
@@ -47,17 +46,25 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
     });
   }
 
+}
+
+export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown, mounts?: Mounts): StreamableHTTPServerTransport {
+  const actor = extensionActor(auth);
+  if (actor && extensions) registerCommunity(server, auth, extensions, actor);
+  const mounted = mounts?.forPrincipal(auth);
   const listIds = new Set<RequestId>();
   const callNames = new Set<string>();
   for (const request of Array.isArray(body) ? body : [body]) {
     if (request?.method === 'tools/list' && (typeof request.id === 'number' || typeof request.id === 'string')) listIds.add(request.id);
-    if (request?.method === 'tools/call' && typeof request.params?.name === 'string' && extensionAlias.test(request.params.name)) {
+    if (request?.method === 'tools/call' && typeof request.params?.name === 'string' &&
+        (actor && extensions && extensionAlias.test(request.params.name) || mounted?.matches(request.params.name))) {
       callNames.add(request.params.name);
     }
   }
   for (const name of callNames) {
     server.registerTool(name, { inputSchema: argsSchema }, async (args, extra) => {
-      try { return await extensions.call(actor, name, args ?? {}, extra.signal); }
+      if (mounted?.matches(name)) return mounted.call(name, args ?? {}, extra.signal);
+      try { return await extensions!.call(actor!, name, args ?? {}, extra.signal); }
       catch (error) {
         if (!(error instanceof ExtensionError)) throw error;
         return { isError: true, content: [{ type: 'text', text: error.message }] };
@@ -69,10 +76,11 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
   // McpServer registers tools from Zod, not JSON Schema. Publish the approved
   // upstream schemas unchanged; only requested aliases need SDK call handlers.
   return new class extends StreamableHTTPServerTransport {
-    override send(message: JSONRPCMessage, options?: { relatedRequestId?: RequestId }) {
+    override async send(message: JSONRPCMessage, options?: { relatedRequestId?: RequestId }) {
       if ('result' in message && listIds.has(message.id) && Array.isArray(message.result.tools)) {
         return super.send({ ...message, result: { ...message.result, tools: [
-          ...message.result.tools.filter(tool => !callNames.has(tool.name)), ...extensions.published(),
+          ...message.result.tools.filter(tool => !callNames.has(tool.name)),
+          ...(actor && extensions ? extensions.published() : []), ...(mounted ? await mounted.list() : []),
         ] } }, options);
       }
       return super.send(message, options);

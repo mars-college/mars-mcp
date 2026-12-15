@@ -25,6 +25,7 @@ const { app, store, extensions, toolChanges } = createApp(config, {
   discordDigest,
   peopleNamesEnv: process.env,
   extensionsEnv: process.env,
+  mountsEnv: process.env,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
   avatarDir: process.env.MARS_AVATAR_DIR?.trim() || undefined,

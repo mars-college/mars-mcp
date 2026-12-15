@@ -108,7 +108,10 @@ function resultFor(message: unknown, id: number, method: string) {
   throw new RemoteError(`The extension returned an invalid ${method} response.`);
 }
 
-type RemoteOptions = { timeoutMs: number; maxBytes: number; trustedLoopback?: boolean; assertion?: string; signal?: AbortSignal };
+type RemoteOptions = {
+  timeoutMs: number; maxBytes: number; trustedLoopback?: boolean; assertion?: string; signal?: AbortSignal;
+  mount?: { bearer: string; ca?: Buffer; delegation?: string };
+};
 type Remote = { list: () => Promise<Tool[]>; call: (name: string, args: Record<string, unknown>) => Promise<CallToolResult> };
 
 export async function remoteExtension<T>(url: string, options: RemoteOptions, run: (remote: Remote) => Promise<T>): Promise<T> {
@@ -144,6 +147,10 @@ export async function remoteExtension<T>(url: string, options: RemoteOptions, ru
     if (session) headers['mcp-session-id'] = session;
     if (protocolVersion) headers['mcp-protocol-version'] = protocolVersion;
     if (method === 'tools/call' && options.assertion) headers.authorization = `Bearer ${options.assertion}`;
+    if (options.mount) {
+      headers.authorization = `Bearer ${options.mount.bearer}`;
+      if (method === 'tools/call' && options.mount.delegation) headers['x-mcp-delegation'] = options.mount.delegation;
+    }
     if (body !== undefined) {
       headers['content-type'] = 'application/json';
       headers['content-length'] = Buffer.byteLength(body);
@@ -153,6 +160,7 @@ export async function remoteExtension<T>(url: string, options: RemoteOptions, ru
       path: endpoint.pathname + endpoint.search, headers,
       ...(tls ? {
         rejectUnauthorized: true,
+        ca: options.mount?.ca,
         servername: isIP(hostname) ? '' : hostname.replace(/\.$/, ''),
         checkServerIdentity: (_: string, certificate: Parameters<typeof checkServerIdentity>[1]) =>
           checkServerIdentity(hostname, certificate),
@@ -253,21 +261,29 @@ export async function remoteExtension<T>(url: string, options: RemoteOptions, ru
     try {
       const result = await abortable(run({
         list: async () => {
-          const raw = await post('tools/list');
-          if (Array.isArray(raw?.tools) && raw.tools.length > MAX_TOOLS) {
-            throw new RemoteError(`The extension lists more than ${MAX_TOOLS} tools.`);
-          }
-          const page = ListToolsResultSchema.safeParse(raw);
-          if (!page.success) throw new RemoteError('The extension returned an invalid tool list.');
-          if (page.data.nextCursor !== undefined) throw new RemoteError('The extension must list all tools in a single response.');
+          const tools: Tool[] = [];
           const names = new Set<string>();
-          for (const tool of page.data.tools) {
-            if (!TOOL_NAME.test(tool.name)) throw new RemoteError('The extension returned an invalid tool name.');
-            if (names.has(tool.name)) throw new RemoteError('The extension returned duplicate tool names.');
-            if (tool.execution?.taskSupport === 'required') throw new RemoteError('The extension lists a tool that requires MCP tasks.');
-            names.add(tool.name);
-          }
-          return page.data.tools;
+          let cursor: string | undefined;
+          let pages = 0;
+          do {
+            const raw = await post('tools/list', cursor === undefined ? undefined : { cursor });
+            const limit = options.mount ? 256 : MAX_TOOLS;
+            if (++pages > 32 || (Array.isArray(raw?.tools) && tools.length + raw.tools.length > limit)) {
+              throw new RemoteError(`The extension lists more than ${limit} tools.`);
+            }
+            const page = ListToolsResultSchema.safeParse(raw);
+            if (!page.success) throw new RemoteError('The extension returned an invalid tool list.');
+            cursor = page.data.nextCursor;
+            if (cursor !== undefined && !options.mount) throw new RemoteError('The extension must list all tools in a single response.');
+            for (const tool of page.data.tools) {
+              if (!(options.mount ? /^[a-z][a-z0-9_]{0,44}$/ : TOOL_NAME).test(tool.name)) throw new RemoteError('The extension returned an invalid tool name.');
+              if (names.has(tool.name)) throw new RemoteError('The extension returned duplicate tool names.');
+              if (tool.execution?.taskSupport === 'required') throw new RemoteError('The extension lists a tool that requires MCP tasks.');
+              names.add(tool.name);
+              tools.push(tool);
+            }
+          } while (cursor !== undefined);
+          return tools;
         },
         call: async (name, args) => {
           const raw = await post('tools/call', { name, arguments: args });

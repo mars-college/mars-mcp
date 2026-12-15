@@ -2,7 +2,11 @@ import { z } from 'zod';
 import type { AuthConfig } from './auth-types.js';
 
 export const DISCORD_API = 'https://discord.com/api/v10';
-export const DiscordMember = z.object({ roles: z.array(z.string().regex(/^\d+$/)), pending: z.boolean().optional() });
+export const DiscordMember = z.object({
+  roles: z.array(z.string().regex(/^\d+$/)), pending: z.boolean().optional(),
+  nick: z.string().nullish(),
+  user: z.object({ id: z.string(), username: z.string(), global_name: z.string().nullish() }).optional(),
+});
 
 /** Mars 2027 (Discord role ID) or any role mapped to "organizer". */
 export const DEFAULT_REQUIRED_ROLES: readonly string[] = ['1530672526420738129', 'organizer'];

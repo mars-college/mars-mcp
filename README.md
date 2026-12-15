@@ -75,6 +75,25 @@ Rotate each static service token at least every six months, and immediately if i
    Confirm it calls `/mcp` successfully.
 4. Delete `previous` and restart mars-mcp. The old token is refused from now on (and is refused anyway once `previous.expiresAt` passes).
 
+### First-party MCP mounts
+
+`MARS_MCP_MOUNTS` is optional private JSON, separate from community extensions.
+It contains `privateKey` (base64url Ed25519 PKCS#8) and `upstreams`: one entry
+per `prefix` (`cable` or `cuelight`) with `url`, `bearer` and optional `caFile`.
+Use loopback or public HTTPS. Pin the matching public key on the product server
+with the Mars issuer and exact audience URL. Members and organizers discover
+tools as `prefix__tool`. Each call checks current Discord membership; the product
+server receives a short-lived signed assertion, never the user's access token.
+
+A service cannot act as a user by supplying a username or ID. To enable a trusted
+interaction host, set `bridge` with its static `service` name and a distinct
+Ed25519 `publicKey` (base64url SPKI). The host signs the verified sender ID
+and exact call, adding `requesterProof` after model generation. The proof is
+single-use and stripped before the upstream request. Keep signing keys outside
+agent workspaces; never enable this for a community extension.
+
+### Screen and character tools
+
 The Cuelight and puppetmaster tools require the `mars-2027` community role. Set `CUELIGHT_URL`
 to the control origin and `CUELIGHT_TOKEN` to a supported operator token scoped
 to `node_read,assignment_read,assignment_write,media_read,media_write`.

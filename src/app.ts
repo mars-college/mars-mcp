@@ -25,6 +25,7 @@ import { Extensions, extensionsEnvironment } from './extensions.js';
 import { extensionsTransport } from './extensions-mcp.js';
 import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
+import { createMounts } from './mounts.js';
 import { createDriveTools, registerDriveTools } from './drive-tools.js';
 
 const VERSION = '0.1.0';
@@ -39,6 +40,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   discordDigest?: DiscordDigest;
   avatarDir?: string;
   extensionsEnv?: NodeJS.ProcessEnv;
+  mountsEnv?: NodeJS.ProcessEnv;
   driveFolder?: string;
 } = {}) {
   const catalog = loadMarsResources(options);
@@ -57,7 +59,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   const extensionOptions = extensionsEnvironment(options.extensionsEnv ?? {});
   const store = new AuthStore(config.databasePath);
   const drive = createDriveTools({ folder: options.driveFolder, key: options.googleServiceAccountJson, fetchGoogle: options.fetchGoogle }, store);
-  const toolChanges = options.extensionsEnv?.MARS_EXTENSIONS_TIER ? new McpToolChanges() : undefined;
+  const toolChanges = options.extensionsEnv?.MARS_EXTENSIONS_TIER || options.mountsEnv?.MARS_MCP_MOUNTS ? new McpToolChanges() : undefined;
+  const mounts = createMounts(options.mountsEnv ?? {}, config, store, peopleNames, () => toolChanges?.changed(), options.fetchDiscord);
   const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions, {
     catalogChanged: () => toolChanges?.changed(),
   }) : undefined;
@@ -139,8 +142,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     registerDriveTools(server, req.auth!, drive);
     if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
     registerPeopleNames(server, req.auth!, peopleNames);
-    const transport = extensions
-      ? extensionsTransport(server, req.auth!, extensions, req.body)
+    const transport = extensions || mounts
+      ? extensionsTransport(server, req.auth!, extensions, req.body, mounts)
       : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
     transport.onerror = () => console.error(`[${SERVICE}] MCP transport error`);
