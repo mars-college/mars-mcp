@@ -92,44 +92,26 @@ and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
 
+A separate `characterBridge` accepts the same fields, with its own service
+principal and key. Give it only the `character-screens` service role. It can
+request only `cuelight__list_nodes` and `cuelight__play` on a verified
+member's behalf. Do not share keys with the interaction host or the mount.
+
 ### Screen and character tools
 
-The Cuelight and puppetmaster tools require the `mars-2027` community role. Set `CUELIGHT_URL`
-to the control origin and `CUELIGHT_TOKEN` to a supported operator token scoped
-to `node_read,assignment_read,assignment_write,media_read,media_write`.
-`cuelight_nodes` lists human-readable node names, including newly paired
-screens that have no assignment yet (generation zero). `cuelight_play {node,url}`
-requires a unique case-insensitive exact name and assigns with generation/If-Match
-concurrency protection. Video URLs are extracted using the operator's pinned
-`CUELIGHT_YT_DLP` executable, downloaded as H264/AAC MP4 (maximum 720p,
-900 seconds and 256 MiB), uploaded through Cuelight's resumable upload API,
-and stored as **file** media. Source-URL tags and content digests reuse existing
-library media. Extractor failures are errors, never disguised as web playback;
-only explicitly unsupported URLs retain the web-item path.
-Set `CUELIGHT_VIDEO_SCRATCH` to a private service state directory and
-`CUELIGHT_FFMPEG` to the ffmpeg executable. Direct HTTPS `.mp4` downloads are
-checked locally with `ffprobe` before upload, even when the source omits
-metadata. They must use H.264 video and either AAC audio or no audio.
-Set `CUELIGHT_FFPROBE` if `ffprobe` is not on the service's `PATH`.
-Scratch files are removed on success and failure. Install a pinned yt-dlp
-release in the service data directory, verify its release SHA-256, and
-configure its absolute path in private runtime env.
-No system-wide install or Cuelight source modification is required.
-Downloads block with bounded subprocess timeouts (30 seconds metadata,
-120 seconds download, 210-second import deadline checked before requests);
-each upload request is bounded to 15 seconds. The result
-includes media kind/digest, assigned generation and a player report, waiting up
-to ten seconds for matching fresh generation/release-digest/playing confirmation.
-`playing: false` means unconfirmed, not a failed assignment. Actual renderer
-screenshots are required to prove advancing video frames.
+For `cuelight`, configure the control TLS URL ending in `/mcp`, its `caFile`
+and a separate delegation-only bearer. The mount connects to 127.0.0.1 on
+that port, authenticating the configured hostname against that CA. Do not give
+Mars an operator token. The product filters the catalog by grant; Mars hides
+organizer tools from member and service discovery.
 
-The importer rejects internal hostnames, non-public IP literals, and hostnames
-that do not resolve exclusively to public addresses within five seconds. This
-checks the input URL only: yt-dlp and its subprocesses can resolve names again,
-follow redirects, and fetch related URLs. This does not prevent DNS rebinding or
-requests to internal addresses later in extraction. To accept untrusted URLs, run the
-extractor and its child processes behind an enforced public-only egress policy;
-proxy settings or pinning just the first hostname are not such a policy.
+Use `cuelight__list_nodes` to find the exact screen name (`items`, then
+`page.nextCursor`), and `cuelight__play {node,url}` for a requested video
+or page. Control imports media, assigns that one screen and waits for a
+fresh player report. `playing: false` means playback is unconfirmed. Allow
+up to 250 seconds for imports, playback and Cable lineup URL additions.
+
+Character tools require the `mars-2027` role and an authenticated user.
 
 Set `MARS_GATEWAY_URL` to the private gateway origin and `MARS_GATEWAY_TOKEN`
 to its shared bearer. `characters_list`, `character_create`, `character_update`,

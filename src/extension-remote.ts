@@ -110,7 +110,7 @@ function resultFor(message: unknown, id: number, method: string) {
 
 type RemoteOptions = {
   timeoutMs: number; maxBytes: number; trustedLoopback?: boolean; assertion?: string; signal?: AbortSignal;
-  mount?: { bearer: string; ca?: Buffer; delegation?: string };
+  mount?: { bearer: string; ca?: Buffer; delegation?: string; loopback: boolean };
 };
 type Remote = { list: () => Promise<Tool[]>; call: (name: string, args: Record<string, unknown>) => Promise<CallToolResult> };
 
@@ -130,7 +130,7 @@ export async function remoteExtension<T>(url: string, options: RemoteOptions, ru
 
   // Use the same vetted numeric destination for every request in this session.
   // Keep the endpoint hostname for HTTP routing, TLS SNI and certificate verification.
-  let address = options.trustedLoopback ? loopbackAddress(hostname) : undefined;
+  let address = options.mount?.loopback ? '127.0.0.1' : options.trustedLoopback ? loopbackAddress(hostname) : undefined;
   const agent = tls ? new https.Agent({ keepAlive: true }) : new http.Agent({ keepAlive: true });
   let nextId = 0;
   let remaining = options.maxBytes;

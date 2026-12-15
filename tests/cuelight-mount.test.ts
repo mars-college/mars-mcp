@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:https';
+import { tmpdir } from 'node:os';
+import { test } from 'node:test';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { createApp } from '../src/app.js';
+import { hash, now, secret } from '../src/auth-store.js';
+
+const pub = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
+
+test('pinned TLS control mount isolates character, Discord and one-shot screen fixtures', async t => {
+  const dir = mkdtempSync(`${tmpdir()}/control-mount-`);
+  t.after(() => rmSync(dir, { recursive: true }));
+  const caFile = `${dir}/ca.pem`;
+  execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-x509',
+    '-subj', '/CN=control.invalid', '-addext', 'subjectAltName=DNS:control.invalid', '-days', '1', '-keyout', `${dir}/key`, '-out', caFile], { stdio: 'ignore' });
+  const signer = generateKeyPairSync('ed25519');
+  const chiba = generateKeyPairSync('ed25519'), character = generateKeyPairSync('ed25519'), fixture = generateKeyPairSync('ed25519');
+  const bearer = secret(), agent = secret(), evalToken = secret(), user = '123456789012345678';
+  const screen = { url: 'https://example.org/fixture.mp4' };
+  const calls: { via: string; role: string; sub: string; op: string; aud: string; jti: string }[] = [];
+  const server = createServer({ key: readFileSync(`${dir}/key`), cert: readFileSync(caFile) }, async (req, res) => {
+    assert(req.headers.authorization === `Bearer ${bearer}`);
+    assert.equal(req.headers.host, new URL(url).host);
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { id, method, params } = JSON.parse(body);
+    if (id === undefined) { res.writeHead(202).end(); return; }
+    let result;
+    if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'control', version: '1' } };
+    if (method === 'tools/list') result = { tools: ['audit_events', 'play', 'list_nodes', 'create_media'].map(name => ({ name,
+      _meta: { 'mcp/role': name === 'audit_events' ? 'organizer' : 'member' }, inputSchema: { type: 'object', properties: {} } })) };
+    if (method === 'tools/call') {
+      assert(!Object.hasOwn(params.arguments, 'requesterProof'));
+      const [encoded, signature] = String(req.headers['x-mcp-delegation']).split('.');
+      assert(verify(null, Buffer.from(encoded!), signer.publicKey, Buffer.from(signature!, 'base64url')));
+      const claims = JSON.parse(Buffer.from(encoded!, 'base64url').toString());
+      assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
+      calls.push(claims);
+      const data = params.name === 'play' ? { node: { name: 'QA screen' }, playing: true, assignedGeneration: 3,
+        mediaKind: 'file', mediaId: randomUUID(), url: screen.url } : { items: [{ name: 'QA screen' }] };
+      result = { content: [{ type: 'text', text: JSON.stringify(data) }] };
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const addr = server.address(); assert(addr && typeof addr !== 'string');
+  const url = `https://control.invalid:${addr.port}/mcp`;
+  const config = { issuer: 'https://mars.invalid', resource: 'https://mars.invalid/mcp', databasePath: ':memory:',
+    discordClientId: '', discordClientSecret: '', discordGuildId: '1', roleMap: { '1': 'mars-2027', '2': 'organizer' },
+    sessionTtl: 900, servicePrincipals: [{ name: 'characters', tokenSha256: hash(agent), roles: ['character-screens'] }] };
+  const mount = { privateKey: signer.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'),
+    bridge: { service: 'chiba', publicKey: pub(chiba.publicKey) }, characterBridge: { service: 'characters', publicKey: pub(character.publicKey) },
+    upstreams: [{ prefix: 'cuelight', url, bearer, caFile }] };
+  const publicKey = pub(fixture.publicKey);
+  const { app, provider, store, toolChanges } = createApp(config, {
+    fetchDiscord: async (url, init) => {
+      assert.equal(url, `http://127.0.0.1:4495/v1/guilds/1/members/${user}`);
+      assert.equal(init?.redirect, 'error');
+      assert.equal(init?.method ?? 'GET', 'GET');
+      assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture');
+      return Response.json({ user: { id: user, username: 'fixture' }, roles: ['1','2'] });
+    },
+    mountsEnv: { MARS_MCP_MEMBER_GATEWAY: '1', MARS_GATEWAY_TOKEN: 'fixture', MARS_GATEWAY_URL: 'http://127.0.0.1:4495',
+      MARS_MCP_MOUNTS: JSON.stringify(mount), MARS_MCP_EVAL: JSON.stringify({
+      tokenSha256: hash(evalToken), publicKey, memberId: user, expiresAt: now() + 300, screen }) },
+  });
+  const http = app.listen(0, '127.0.0.1'); await once(http, 'listening');
+  t.after(() => { toolChanges?.close(); http.closeAllConnections(); http.close(); store.close(); });
+  const address = http.address(); assert(address && typeof address !== 'string');
+  async function rpc(token: string, op?: string, args = {}, key?: KeyObject) {
+    const name = `cuelight__${op}`;
+    const claims = { type: 'mcp-requester-v1', sub: user, op: name, hash: hash(JSON.stringify(args)), iat: now(), exp: now() + 45, jti: randomUUID() };
+    const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const requesterProof = key && `${encoded}.${sign(null, Buffer.from(encoded), key).toString('base64url')}`;
+    const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST', headers: {
+      Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: op ? 'tools/call' : 'tools/list', params: op ? { name, arguments: { ...args, requesterProof } } : {} }) });
+    return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result;
+  }
+  const oauth = (roles: string[]) => provider.issueAccess('member', { subject: user, guildId: '1', username: 'fixture', membershipAt: now(), roles }).access_token;
+  const list = async (token: string) => (await rpc(token)).tools.map((tool: { name: string }) => tool.name).filter((name: string) => name.startsWith('cuelight__'));
+  const member = oauth(['mars-2027']);
+  assert.deepEqual(await list(agent), ['cuelight__play', 'cuelight__list_nodes']);
+  assert.deepEqual(await list(evalToken), await list(agent));
+  assert(!(await list(member)).includes('cuelight__audit_events'));
+  assert((await list(oauth(['organizer']))).includes('cuelight__audit_events'));
+  assert((await rpc(member, 'audit_events')).isError);
+  assert((await rpc(agent, 'list_nodes', {}, chiba.privateKey)).isError);
+  assert((await rpc(agent, 'create_media', {}, character.privateKey)).isError);
+  assert(!(await rpc(agent, 'list_nodes', {}, character.privateKey)).isError);
+  assert.equal(calls[0]?.sub, user);
+  assert.equal(calls[0]?.via, 'service:characters');
+  assert.equal(calls[0]?.aud, url);
+  const input = { node: 'QA screen', ...screen };
+  assert((await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
+  assert((await rpc(evalToken, 'play', { ...input, node: 'Venue' }, fixture.privateKey)).isError);
+  assert((await rpc(evalToken, 'play', { ...input, url: 'https://example.org/other' }, fixture.privateKey)).isError);
+  assert(!(await rpc(evalToken, 'list_nodes', {}, fixture.privateKey)).isError);
+  assert(!(await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
+  assert((await rpc(evalToken, 'play', input, fixture.privateKey)).isError);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.role, 'member');
+  assert.equal(calls[2]?.sub, `eval:${hash(publicKey)}`);
+  const receipt = store.get('eval-operation', `${hash(publicKey)}:cuelight__play`);
+  assert.match(JSON.stringify(receipt), /"playing":true/);
+  assert.doesNotMatch(JSON.stringify(receipt), /fixture.mp4/);
+});

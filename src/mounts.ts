@@ -5,13 +5,14 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { hash, now, type AuthStore } from './auth-store.js';
 import { isServicePrincipal, type AuthConfig } from './auth-types.js';
-import { communityRoles, fetchGuildMember } from './discord-membership.js';
+import { communityRoles, DiscordMember, fetchGuildMember } from './discord-membership.js';
 import { parseExtensionUrl, remoteExtension } from './extension-remote.js';
 import type { PeopleNames } from './people-names.js';
 
 const configSchema = z.strictObject({
   privateKey: z.string(),
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
+  characterBridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
   upstreams: z.array(z.strictObject({ prefix: z.enum(['cable', 'cuelight']), url: z.string(),
     bearer: z.string().regex(/^[\w-]{43,128}$/), caFile: z.string().optional() })).min(1).max(2),
 });
@@ -19,7 +20,12 @@ const discordId = z.string().regex(/^\d{17,20}$/);
 // A short-lived fixture can test the actual mount but can never speak as a
 // member. Membership is checked live, attribution is a separate eval actor.
 const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  publicKey: z.string(), memberId: discordId, expiresAt: z.int() });
+  publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
+  screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional() });
+const playback = z.object({
+  node: z.object({ name: z.literal('QA screen') }), playing: z.boolean(), mediaId: z.uuid(),
+  mediaKind: z.literal('file'), assignedGeneration: z.int().positive(),
+});
 const attestation = z.strictObject({ type: z.literal('mcp-requester-v1'), sub: discordId, op: z.string(),
   hash: z.string(), iat: z.int(), exp: z.int(), jti: z.uuid() });
 interface MountedTools {
@@ -40,19 +46,44 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
   try {
     const settings = configSchema.parse(JSON.parse(env.MARS_MCP_MOUNTS));
     const key = createPrivateKey({ key: Buffer.from(settings.privateKey, 'base64url'), format: 'der', type: 'pkcs8' });
-    const bridge = settings.bridge;
-    const verifier = bridge && createPublicKey({ key: Buffer.from(bridge.publicKey, 'base64url'), format: 'der', type: 'spki' });
-    if (key.asymmetricKeyType !== 'ed25519' || verifier && verifier.asymmetricKeyType !== 'ed25519') throw new Error();
-    if (!config.discordBotToken || new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
+    const verifiers = new Map<string, KeyObject>();
+    const signer = createPublicKey(key);
+    if (key.asymmetricKeyType !== 'ed25519') throw new Error();
+    for (const bridge of [settings.bridge, settings.characterBridge]) {
+      if (!bridge) continue;
+      const subject = `service:${bridge.service}`;
+      const verifier = createPublicKey({ key: Buffer.from(bridge.publicKey, 'base64url'), format: 'der', type: 'spki' });
+      if (verifier.asymmetricKeyType !== 'ed25519' || verifier.equals(signer) || verifiers.has(subject) ||
+          [...verifiers.values()].some(k => k.equals(verifier))) throw new Error();
+      verifiers.set(subject, verifier);
+    }
+    if (new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
+    const gateway = env.MARS_MCP_MEMBER_GATEWAY === '1';
+    if (gateway ? config.discordBotToken || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(env.MARS_GATEWAY_URL ?? '') ||
+        !env.MARS_GATEWAY_TOKEN || !/^\d+$/.test(config.discordGuildId) : !config.discordBotToken) throw new Error();
+    async function membership(sub: string) {
+      if (!gateway) return fetchGuildMember(discord, config, sub);
+      // The dev gateway owns its bot credential. Neither a caller nor the
+      // upstream receives it, or selects the guild, route or HTTP method.
+      const response = await discord(`${env.MARS_GATEWAY_URL}/v1/guilds/${config.discordGuildId}/members/${sub}`, {
+        headers: { Authorization: `Bearer ${env.MARS_GATEWAY_TOKEN}` }, redirect: 'error', signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) { await response.body?.cancel(); return null; }
+      const member = DiscordMember.parse(await response.json());
+      return member.pending ? null : member;
+    }
     const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
-        fixtureKey.equals(createPublicKey(key)) || verifier && fixtureKey.equals(verifier))) throw new Error();
+        fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
+    if (new Set(settings.upstreams.map(u => u.bearer)).size !== settings.upstreams.length) throw new Error();
     const sources = settings.upstreams.map(source => {
       const url = parseExtensionUrl(source.url, true);
-      if (new URL(url).search) throw new Error();
+      const endpoint = new URL(url);
+      const loopback = source.prefix === 'cuelight';
+      if (endpoint.search || loopback && (endpoint.protocol !== 'https:' || endpoint.pathname !== '/mcp' || !source.caFile)) throw new Error();
       const prefix = source.prefix + '__';
-      const mount = { bearer: source.bearer, ca: source.caFile ? readFileSync(source.caFile) : undefined };
+      const mount = { bearer: source.bearer, ca: source.caFile ? readFileSync(source.caFile) : undefined, loopback };
       const options = { trustedLoopback: true, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024, mount };
       let cached: Tool[] = [];
       let until = 0;
@@ -94,12 +125,17 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     function tools(auth: AuthInfo, window?: z.output<typeof evalWindow>): MountedTools | undefined {
       const { subject, ownerId, roles } = auth.extra ?? {};
       const service = isServicePrincipal(auth);
-      if (!Array.isArray(roles) || !(roles.includes('mars-2027') || roles.includes('organizer'))) return;
-      if (service && !window && (!bridge || subject !== `service:${bridge.service}` || auth.clientId !== subject)) return;
+      const character = service && settings.characterBridge && subject === `service:${settings.characterBridge.service}`;
+      const verifier = service && subject === auth.clientId ? verifiers.get(auth.clientId) : undefined;
+      if (!Array.isArray(roles) || !(roles.includes('mars-2027') || roles.includes('organizer') ||
+          character && roles.includes('character-screens'))) return;
+      if (service && !window && !verifier) return;
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const allowed = (tool: Tool) => (!window || tool.name === 'cable__channels' || tool.name === 'cable__channel_create') &&
+      const limitedTools = character || window?.screen ? ['cuelight__list_nodes', 'cuelight__play']
+        : window && ['cable__channels', 'cable__channel_create'];
+      const allowed = (tool: Tool) => (!limitedTools || limitedTools.includes(tool.name)) &&
         (tool._meta?.['mcp/role'] !== 'organizer' || !service && roles.includes('organizer'));
       return {
         matches: name => !!find(name) && /^[a-z]+__[a-z][a-z0-9_]{0,44}$/.test(name),
@@ -116,16 +152,21 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         },
         async call(name, input, signal) {
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
-          const source = find(name)!;
+          const source = find(name);
+          if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          if (window?.screen && name === 'cuelight__play' &&
+              (args.node !== 'QA screen' || args.url !== window.screen.url || Object.keys(args).length !== 2)) {
+            return fail('Only the requested video on the QA screen is allowed.');
+          }
           let sub: string;
           try {
             sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args) : user.data!;
             if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
           try {
-            const member = await fetchGuildMember(discord, config, sub);
+            const member = await membership(sub);
             if (!member || member.user?.id !== sub) return fail('Membership required.');
             const current = communityRoles(config.roleMap, member.roles);
             const organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
@@ -141,6 +182,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
             } : undefined;
             const quota = window && hash(window.publicKey) + ':' + name;
+            if (window?.screen && name === 'cuelight__play' &&
+                !store.get<{ listed: boolean }>('eval-operation', `${hash(window.publicKey)}:cuelight__list_nodes`)?.listed) {
+              return fail('List the QA screen first.');
+            }
             if (window && quota && !store.transaction(() => {
               if (store.get('eval-operation', quota)) return false;
               store.put('eval-operation', quota, receipt ?? true, window.expiresAt);
@@ -153,8 +198,17 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti, op, hash: hash(JSON.stringify(args)) };
             const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
             const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
-            const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: 30_000,
+            const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||
+              (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
+            const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: importing ? 250_000 : 30_000,
               mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+            if (window?.screen && quota && !result.isError && result.content[0]?.type === 'text') {
+              const data = JSON.parse(result.content[0].text);
+              const verified = name === 'cuelight__play' ? playback.parse(data) : { listed: z.object({
+                items: z.array(z.object({ name: z.string() })),
+              }).parse(data).items.some(item => item.name === 'QA screen') };
+              store.put('eval-operation', quota, { correlation: jti, ...verified }, window.expiresAt);
+            }
             if (window && quota && receipt && result.isError && result.content[0]?.type === 'text') {
               const duplicate = /^Channel already exists at number (\d+)$/.exec(result.content[0].text);
               if (duplicate) store.put('eval-operation', quota, { ...receipt, duplicate: Number(duplicate[1]) }, window.expiresAt);
