@@ -425,6 +425,7 @@ test('Discord REST backfill, poll and ranked MCP search reconcile edits and dele
 
 test('Discord category scope indexes new channels and their threads without escaping the allowlist', async t => {
   const category = '500', otherCategory = '501', fresh = '502', voice = '503';
+  const forum = '510', forumPost = '511', oldPost = '512', media = '513', stage = '514';
   const active = '504', archived = '505', privateThread = '506', outsideThread = '507', earlier = '508', later = '509';
   const timestamp = '2025-03-03T00:00:00.000Z';
   const archiveTime = '2025-03-05T00:00:00.000Z';
@@ -435,8 +436,11 @@ test('Discord category scope indexes new channels and their threads without esca
     ({ id, name: `thread-${id}`, type, parent_id, thread_metadata: { archive_timestamp } });
   const general = channel(PUBLIC, 0, category);
   const channelList = [channel(category, 4), channel(otherCategory, 4), general, channel(HIDDEN, 0, otherCategory),
-    channel(EXCLUDED, 0, category), channel(BOT_DENIED, 0, category), channel(voice, 2, category)];
-  const activeList = [threads(active, PUBLIC, 11), threads(privateThread, PUBLIC, 12), threads(outsideThread, HIDDEN, 11)];
+    channel(EXCLUDED, 0, category), channel(BOT_DENIED, 0, category), channel(voice, 2, category),
+    channel(forum, 15, category), channel(media, 16, category), channel(stage, 13, category)];
+  const activeList = [threads(active, PUBLIC, 11), threads(privateThread, PUBLIC, 12), threads(outsideThread, HIDDEN, 11),
+    threads(forumPost, forum, 11)];
+  const archivedFrom: string[] = [];
   const pages: string[] = [];
   let memberJoined = false;
   let clock = 1_000;
@@ -455,7 +459,9 @@ test('Discord category scope indexes new channels and their threads without esca
     const archive = /^\/api\/v10\/channels\/(\d+)\/(?:users\/@me\/)?threads\/archived\/(public|private)$/.exec(url.pathname);
     if (archive) {
       const [, parent, type] = archive;
-      assert([PUBLIC, fresh].includes(parent!));
+      assert([PUBLIC, fresh, forum, media].includes(parent!));
+      archivedFrom.push(`${parent}/${type}`);
+      if (parent === forum) return Response.json({ threads: [threads(oldPost, forum, 11)], has_more: false });
       if (parent !== PUBLIC) return Response.json({ threads: [], has_more: false });
       if (type === 'private') {
         assert(url.pathname.includes('/users/@me/'));
@@ -484,8 +490,12 @@ test('Discord category scope indexes new channels and their threads without esca
   t.after(() => archive.close());
   await archive.poll();
   const ids = (hits: unknown) => (hits as Array<{ channelId: string }>).map(hit => hit.channelId).sort();
-  const initial = [PUBLIC, active, archived, privateThread, earlier].sort();
+  const initial = [PUBLIC, active, archived, privateThread, earlier, voice, stage, forumPost, oldPost].sort();
+  // Forum and media parents hold no messages of their own: only their posts (threads) are fetched.
   assert.deepEqual([...pages].sort(), initial);
+  assert(!pages.includes(forum) && !pages.includes(media));
+  assert(archivedFrom.includes(`${forum}/public`) && archivedFrom.includes(`${media}/public`));
+  assert(!archivedFrom.some(item => item.startsWith(`${forum}/private`) || item.startsWith(`${media}/private`)));
   const connect = await runningMcp(t, { discordArchive: archive });
   const service = await connect('fixture-agent', true);
   const search = async () => {
@@ -496,7 +506,7 @@ test('Discord category scope indexes new channels and their threads without esca
   assert.deepEqual(await search(), initial);
   const recent = async () => {
     const result = await service.callTool({ name: 'discord_recent', arguments: {
-      channels: [...initial, fresh, HIDDEN, EXCLUDED, BOT_DENIED, outsideThread, voice, later],
+      channels: [...initial, fresh, HIDDEN, EXCLUDED, BOT_DENIED, outsideThread, forum, later],
       since: timestamp, before: '2025-03-04T00:00:00.000Z',
     } });
     assert(!result.isError);
@@ -510,6 +520,8 @@ test('Discord category scope indexes new channels and their threads without esca
   assert.deepEqual(ids(await memberSearch()), initial);
 
   general.parent_id = otherCategory;
+  // Moving a forum out of scope drops its posts too.
+  for (const item of channelList) if ([voice, forum, media, stage].includes(item.id)) item.parent_id = otherCategory;
   channelList.push(channel(fresh, 5, category));
   clock += 60_000;
   await archive.poll();

@@ -32,6 +32,10 @@ const ADMINISTRATOR = 1n << 3n;
 const READ_ARCHIVE = (1n << 10n) | (1n << 16n); // View Channel + Read Message History
 const MANAGE_THREADS = 1n << 34n;
 const PERMISSION_TTL = 15_000;
+// Channels whose own message list is archived: text, voice-channel chat, announcement, stage chat.
+const MESSAGE_TYPES: ReadonlySet<number> = new Set([0, 2, 5, 13]);
+// Channels whose threads are archived: text, announcement, forum and media (forum/media posts are threads).
+const THREAD_PARENT_TYPES: ReadonlySet<number> = new Set([0, 5, 15, 16]);
 
 interface ChannelScope {
   excluded: ReadonlySet<string>;
@@ -131,7 +135,7 @@ export class DiscordRest {
       ]);
       const { includedCategories, excluded, publicChannels } = this.scope;
       const data = { owner: details.owner_id, roles: new Map(guildRoles.map(role => [role.id, role.permissions])),
-        channels: guildChannels.filter(channel => (channel.type === 0 || channel.type === 5)
+        channels: guildChannels.filter(channel => (MESSAGE_TYPES.has(channel.type) || THREAD_PARENT_TYPES.has(channel.type))
           && channel.permission_overwrites !== undefined && !excluded.has(channel.id)
           && (includedCategories === undefined || (channel.parent_id != null && includedCategories.has(channel.parent_id)))) };
       if (!data.roles.has(this.guildId)) throw new Error('Discord guild is missing its everyone role');
@@ -140,12 +144,12 @@ export class DiscordRest {
       const botChannels = new Map<string, string>();
       const serviceChannels = new Map<string, string>();
       for (const channel of data.channels) {
-        if (!readable.has(channel.id)) continue;
+        if (!readable.has(channel.id) || !MESSAGE_TYPES.has(channel.type)) continue;
         botChannels.set(channel.id, channel.name);
         if (includedCategories !== undefined || publicChannels.has(channel.id)) serviceChannels.set(channel.id, channel.name);
       }
       const threads = includedCategories !== undefined && readable.size
-        ? await this.guildThreads(base, data.channels, readable, signal) : new Map<string, Thread>();
+        ? await this.guildThreads(base, data.channels.filter(channel => THREAD_PARENT_TYPES.has(channel.type)), readable, signal) : new Map<string, Thread>();
       for (const item of threads.values()) {
         botChannels.set(item.id, item.name);
         serviceChannels.set(item.id, item.name);
