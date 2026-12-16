@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, type RequestListener } from 'node:http';
+import { createServer as createTLS } from 'node:https';
+import { tmpdir } from 'node:os';
+import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
+import { createApp } from '../src/app.js';
+import { hash, now, secret } from '../src/auth-store.js';
+
+const spki = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
+
+test('SDK discovery and calls isolate mounted grants, verified hosts and outages', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const dir = mkdtempSync(`${tmpdir()}/mount-sdk-`), caFile = `${dir}/ca.pem`;
+  t.after(() => rmSync(dir, { recursive: true }));
+  execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-x509',
+    '-subj', '/CN=control.invalid', '-addext', 'subjectAltName=DNS:control.invalid', '-days', '1', '-keyout', `${dir}/key`, '-out', caFile], { stdio: 'ignore' });
+  const delegate = generateKeyPairSync('ed25519'), host = generateKeyPairSync('ed25519'), fixture = generateKeyPairSync('ed25519');
+  const hostToken = secret(), temporary = secret(), memberId = '123456789012345678';
+  const products = {
+    cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder','skins','channel_audit'],
+    cuelight: ['list_nodes','play','list_releases','list_assets','screenshot'],
+  };
+  let offline = false;
+  const calls: string[] = [];
+  async function product(prefix: keyof typeof products) {
+    const bearer = secret(), secure = prefix === 'cuelight';
+    const listener: RequestListener = async (request, response) => {
+      assert(request.headers.authorization === `Bearer ${bearer}`);
+      let body = '';
+      for await (const chunk of request) body += chunk;
+      const message = JSON.parse(body);
+      const proof = request.headers['x-mcp-delegation'];
+      if (message.method !== 'tools/call') assert.equal(proof, undefined);
+      if (!secure && offline) { response.writeHead(503).end('private upstream detail'); return; }
+      const server = new Server({ name: prefix, version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, ({ params }) => {
+        const names = products[prefix];
+        const tools = names.map((name): Tool => ({ name, inputSchema: { type: 'object', additionalProperties: false },
+          _meta: { 'mcp/role': name === names.at(-1) ? 'organizer' : 'member' } }));
+        if (!params?.cursor) return { tools: [tools[0]!, { name: 'unclassified', inputSchema: { type: 'object' } }],
+          nextCursor: prefix + '-more' };
+        assert.equal(params.cursor, prefix + '-more');
+        return { tools: tools.slice(1) };
+      });
+      server.setRequestHandler(CallToolRequestSchema, ({ params }) => {
+        const [encoded, signature] = String(proof).split('.');
+        assert(verify(null, Buffer.from(encoded!), delegate.publicKey, Buffer.from(signature!, 'base64url')));
+        const claims = JSON.parse(Buffer.from(encoded!, 'base64url').toString());
+        assert.equal(claims.aud, url);
+        assert.equal(claims.op, params.name);
+        assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
+        assert(!Object.hasOwn(params.arguments!, 'requesterProof'));
+        calls.push(`${prefix}__${params.name}:${claims.via}:${claims.role}`);
+        const data = secure ? { items: [{ name: 'mbp-mars' }] }
+          : { channels: [{ name: 'DooM tv', number: 66, retired: false, description: 'omit from receipt' }] };
+        return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
+      });
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !secure });
+      await server.connect(transport);
+      try { await transport.handleRequest(request, response, message); }
+      finally { await server.close(); }
+    };
+    const http = secure ? createTLS({ key: readFileSync(`${dir}/key`), cert: readFileSync(caFile) }, listener) : createServer(listener);
+    http.listen(0, '127.0.0.1'); await once(http, 'listening');
+    t.after(() => { http.closeAllConnections(); http.close(); });
+    const address = http.address(); assert(address && typeof address !== 'string');
+    const url = `${secure ? 'https://control.invalid' : 'http://127.0.0.1'}:${address.port}/mcp`;
+    return { prefix, url, bearer, caFile: secure ? caFile : undefined };
+  }
+  const [cable, cuelight] = await Promise.all([product('cable'), product('cuelight')]);
+  const config = { issuer: 'https://mars.invalid', resource: 'https://mars.invalid/mcp', databasePath: ':memory:',
+    discordClientId: '', discordClientSecret: '', discordGuildId: '1', discordBotToken: 'local', roleMap: { '1': 'mars-2027', '2': 'organizer' },
+    sessionTtl: 900, servicePrincipals: [{ name: 'openclaw', tokenSha256: hash(hostToken), roles: ['mars-2027','organizer'] }] };
+  const mounts = { privateKey: delegate.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'),
+    bridge: { service: 'openclaw', publicKey: spki(host.publicKey) }, upstreams: [cable, cuelight] };
+  const publicKey = spki(fixture.publicKey);
+  const env = { MARS_MCP_MOUNTS: JSON.stringify(mounts), MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, catalog: true }) };
+  for (const changed of [{ bearer: hostToken }, { bearer: temporary }, { bearer: cuelight.bearer }, { url: cuelight.url }]) {
+    assert.throws(() => createApp(config, { mountsEnv: { ...env,
+      MARS_MCP_MOUNTS: JSON.stringify({ ...mounts, upstreams: [{ ...cable, ...changed }, cuelight] }) } }), /Invalid MCP mount/);
+  }
+  let roles = ['1','2'];
+  const { app, store, provider, toolChanges } = createApp(config, { mountsEnv: env,
+    fetchDiscord: async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }) });
+  const http = app.listen(0, '127.0.0.1'); await once(http, 'listening');
+  const address = http.address(); assert(address && typeof address !== 'string');
+  const clients: Client[] = [];
+  t.after(async () => {
+    await Promise.all(clients.map(c => c.close()));
+    toolChanges?.close(); http.closeAllConnections(); http.close(); store.close();
+  });
+  async function connect(token: string) {
+    const client = new Client({ name: 'catalog', version: '1' });
+    clients.push(client);
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }));
+    return client;
+  }
+  const oauth = (roles: string[]) => provider.issueAccess('fixture', {
+    subject: memberId, guildId: '1', username: 'fixture', membershipAt: now(), roles,
+  }).access_token;
+  const [chiba, member, organizer, evaluation] = await Promise.all([
+    connect(hostToken), connect(oauth(['mars-2027'])), connect(oauth(['organizer'])), connect(temporary),
+  ]);
+  async function catalog(client: Client) {
+    const { tools } = await client.listTools();
+    return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
+  }
+  const active = [...products.cable.slice(0,7).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play'].sort();
+  const common = [...active, 'cable__skins', 'cuelight__list_releases', 'cuelight__list_assets'].sort();
+  assert.deepEqual(await catalog(chiba), active);
+  assert.deepEqual(await catalog(member), common);
+  assert.deepEqual(await catalog(organizer), [...common, 'cable__channel_audit','cuelight__screenshot'].sort());
+  assert.deepEqual(await catalog(evaluation), ['cable__channels','cuelight__list_nodes']);
+  function signed(client: Client, name: string, args = {}) {
+    const encoded = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', sub: memberId, op: name,
+      hash: hash(JSON.stringify(args)), iat: now(), exp: now() + 30, jti: randomUUID() })).toString('base64url');
+    const signature = sign(null, Buffer.from(encoded), (client === chiba ? host : fixture).privateKey);
+    return client.callTool({ name, arguments: { ...args, requesterProof: encoded + '.' + signature.toString('base64url') } });
+  }
+  for (const name of ['cable__skins','cuelight__list_assets','cuelight__screenshot']) assert((await signed(chiba, name)).isError);
+  assert((await member.callTool({ name: 'cuelight__screenshot' })).isError);
+  assert((await organizer.callTool({ name: 'cable__unclassified' })).isError);
+  for (const name of ['cuelight_nodes','cuelight_play']) {
+    const result = await member.callTool({ name });
+    assert(result.isError);
+  }
+  assert(!(await signed(chiba, 'cable__channels')).isError);
+  assert(!(await member.callTool({ name: 'cuelight__list_releases' })).isError);
+  assert(!(await organizer.callTool({ name: 'cuelight__screenshot' })).isError);
+  roles = ['1'];
+  assert((await organizer.callTool({ name: 'cuelight__screenshot' })).isError);
+  for (const name of ['cable__channel_create','cuelight__play']) assert((await signed(evaluation, name)).isError);
+  assert((await signed(evaluation, 'cable__channels', { channelId: randomUUID() })).isError);
+  assert((await signed(evaluation, 'cuelight__list_nodes', { cursor: 'unissued' })).isError);
+  for (const name of ['cable__channels','cuelight__list_nodes']) {
+    assert(!(await signed(evaluation, name)).isError);
+    assert((await signed(evaluation, name)).isError);
+    const record = store.get('eval-operation', `${hash(publicKey)}:${name}`);
+    assert.match(JSON.stringify(record), name === 'cable__channels' ? /DooM tv/ : /mbp-mars/);
+    assert.doesNotMatch(JSON.stringify(record), /omit from receipt/);
+  }
+  assert.deepEqual(calls, ['cable__channels:service:openclaw:organizer','cuelight__list_releases:oauth:member',
+    'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
+  offline = true;
+  const failed = await member.callTool({ name: 'cable__channels' });
+  assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);
+  t.mock.timers.tick(31_000);
+  assert.deepEqual(await catalog(member), common.filter(n => n.startsWith('cuelight__')));
+  assert(!(await member.callTool({ name: 'cuelight__list_nodes' })).isError);
+  offline = false;
+  t.mock.timers.tick(5_001);
+  assert.deepEqual(await catalog(member), common);
+  assert(!(await member.callTool({ name: 'cable__skins' })).isError);
+});

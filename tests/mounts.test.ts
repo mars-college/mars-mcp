@@ -29,6 +29,7 @@ test('trusted mounts require a current member and bind the exact requester, argu
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
     if (method === 'tools/list') result = { tools: [{ name: params?.cursor ? 'channel_create' : 'other',
+      _meta: { 'mcp/role': 'member' },
       inputSchema: { type: 'object', properties: { name: { type: 'string' }, number: { type: 'integer' },
         description: { type: 'string' } }, required: ['name'], additionalProperties: false },
       annotations: { readOnlyHint: !params?.cursor } }], nextCursor: params?.cursor ? undefined : 'page2' };

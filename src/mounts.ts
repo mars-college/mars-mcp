@@ -21,7 +21,16 @@ const discordId = z.string().regex(/^\d{17,20}$/);
 // member. Membership is checked live, attribution is a separate eval actor.
 const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
   publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
-  screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional() });
+  screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional(),
+  catalog: z.literal(true).optional() }).refine(window => !window.catalog || !window.screen);
+const screenTools = ['cuelight__list_nodes', 'cuelight__play'];
+const cableFixture = ['cable__channels', 'cable__channel_create'];
+const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
+// Chiba's prompt and dispatcher share the same ceiling, independent of new
+// product releases. Other clients discover the full role/grant intersection.
+const chibaTools = [...screenTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
+  'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete'];
+const guide = z.object({ channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })) });
 // One listing may span pages. A continuation must consume the most recent
 // server-issued cursor, and stops at the target or the traversal bound.
 const maxScreenPages = 32;
@@ -83,12 +92,23 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
-    if (new Set(settings.upstreams.map(u => u.bearer)).size !== settings.upstreams.length) throw new Error();
+    const credentials = new Set(config.servicePrincipals?.flatMap(p => [p.tokenSha256, p.previous?.tokenSha256]));
+    if (config.discordBotToken) credentials.add(hash(config.discordBotToken));
+    if (env.MARS_GATEWAY_TOKEN) credentials.add(hash(env.MARS_GATEWAY_TOKEN));
+    if (fixture) {
+      if (credentials.has(fixture.tokenSha256)) throw new Error();
+      credentials.add(fixture.tokenSha256);
+    }
+    const destinations = new Set<string>();
     const sources = settings.upstreams.map(source => {
       const url = parseExtensionUrl(source.url, true);
       const endpoint = new URL(url);
       const loopback = source.prefix === 'cuelight';
       if (endpoint.search || loopback && (endpoint.protocol !== 'https:' || endpoint.pathname !== '/mcp' || !source.caFile)) throw new Error();
+      const digest = hash(source.bearer);
+      if (credentials.has(digest) || destinations.has(url)) throw new Error();
+      credentials.add(digest);
+      destinations.add(url);
       const prefix = source.prefix + '__';
       const mount = { bearer: source.bearer, ca: source.caFile ? readFileSync(source.caFile) : undefined, loopback };
       const options = { trustedLoopback: true, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024, mount };
@@ -140,14 +160,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const limitedTools = character || window?.screen ? ['cuelight__list_nodes', 'cuelight__play']
-        : window && ['cable__channels', 'cable__channel_create'];
-      const allowed = (tool: Tool) => (!limitedTools || limitedTools.includes(tool.name)) &&
-        (tool._meta?.['mcp/role'] !== 'organizer' || !service && roles.includes('organizer'));
+      const limitedTools = window?.catalog ? catalogFixture : character || window?.screen ? screenTools
+        : window ? cableFixture : service ? chibaTools : undefined;
+      const allowed = (tool: Tool, organizer: boolean) => {
+        const role = tool._meta?.['mcp/role'];
+        return (!limitedTools || limitedTools.includes(tool.name)) &&
+          (role === 'member' || role === 'organizer' && organizer && !service);
+      };
       return {
         matches: name => !!find(name) && /^[a-z]+__[a-z][a-z0-9_]{0,44}$/.test(name),
         async list() {
-          const tools = (await Promise.all(sources.map(source => source.list()))).flat().filter(allowed);
+          const tools = (await Promise.all(sources.map(source => source.list()))).flat()
+            .filter(tool => allowed(tool, roles.includes('organizer')));
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service) return tools;
@@ -163,6 +187,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          if (window?.catalog && Object.keys(args).some(key => name !== 'cuelight__list_nodes' || key !== 'cursor')) {
+            return fail('Only unfiltered listings are allowed.');
+          }
           if (window?.screen && name === 'cuelight__play' &&
               (args.node !== 'QA screen' || args.url !== window.screen.url || Object.keys(args).length !== 2)) {
             return fail('Only the requested video on the QA screen is allowed.');
@@ -178,7 +205,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             const current = communityRoles(config.roleMap, member.roles);
             const organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
             if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
-            if (!(await source.list()).some(tool => tool.name === name && allowed(tool))) return fail('Tool unavailable.');
+            if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
             const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
             const op = name.slice(source.prefix.length);
             const time = now();
@@ -196,7 +223,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             let page = 1;
             if (window && quota && !store.transaction(() => {
               const previous = store.get<true | { page: number; next?: string }>('eval-operation', quota);
-              if (window.screen && name === 'cuelight__list_nodes') {
+              if ((window.screen || window.catalog) && name === 'cuelight__list_nodes') {
                 if (!previous) {
                   if (args.cursor !== undefined) return false;
                 } else {
@@ -219,16 +246,20 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
             const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: importing ? 250_000 : 30_000,
               mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
-            if (window?.screen && quota && !result.isError && result.content[0]?.type === 'text') {
-              const data = JSON.parse(result.content[0].text);
-              if (name === 'cuelight__play') {
+            if ((window?.screen || window?.catalog) && quota && !result.isError && result.content[0]?.type === 'text') {
+              const data = result.structuredContent ?? JSON.parse(result.content[0].text);
+              if (name === 'cable__channels') {
+                const channel = guide.parse(data).channels.find(row => !row.retired && row.name === 'DooM tv');
+                store.put('eval-operation', quota, { correlation: jti, channel }, window.expiresAt);
+              } else if (name === 'cuelight__play') {
                 store.put('eval-operation', quota, { correlation: jti, ...playback.parse(data) }, window.expiresAt);
               } else {
                 const nodes = screenPage.parse(data);
-                const listed = nodes.items.some(item => item.name === 'QA screen');
+                const target = window.catalog ? 'mbp-mars' : 'QA screen';
+                const listed = nodes.items.some(item => item.name === target);
                 const cursor = nodes.page?.nextCursor;
                 const next = !listed && cursor ? hash(cursor) : undefined;
-                store.put('eval-operation', quota, { correlation: jti, listed, page, next }, window.expiresAt);
+                store.put('eval-operation', quota, { correlation: jti, listed, page, next, screen: listed ? target : undefined }, window.expiresAt);
               }
             }
             if (window && quota && receipt && result.isError && result.content[0]?.type === 'text') {

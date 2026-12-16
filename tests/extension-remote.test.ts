@@ -23,12 +23,14 @@ const echoTool: Tool = {
 async function fixture(t: TestContext, options: {
   json?: boolean;
   list?: ListToolsResult;
+  page?: (cursor?: string) => ListToolsResult;
   openSseList?: boolean;
 } = {}) {
   const requests: { method: string; authorization?: string; session?: string }[] = [];
   let closed = false;
   const mcp = new Server({ name: 'fixture', version: '1.0.0' }, { capabilities: { tools: {} } });
-  mcp.setRequestHandler(ListToolsRequestSchema, () => options.list ?? { tools: [echoTool] });
+  mcp.setRequestHandler(ListToolsRequestSchema, ({ params }) =>
+    options.page?.(params?.cursor) ?? options.list ?? { tools: [echoTool] });
   mcp.setRequestHandler(CallToolRequestSchema, ({ params }): CallToolResult => {
     assert.equal(params.task, undefined);
     const text = String(params.arguments?.text);
@@ -109,6 +111,30 @@ test('remote MCP rejects unsupported tool lists without calling a tool', async t
       assert.deepEqual(f.requests.map(entry => entry.method), ['initialize', 'notifications/initialized', 'tools/list', 'DELETE']);
     });
   }
+});
+
+test('mounted SDK discovery stops before a repeated, oversized or 33rd cursor request', async t => {
+  const options = { ...remoteOptions, mount: { loopback: false, bearer: 'fixture' }, maxBytes: 2 * 1024 * 1024 };
+  const cases: [string, (page: number) => ListToolsResult, number, RegExp][] = [
+    ['cycle', () => ({ tools: [], nextCursor: 'again' }), 2, /Invalid tool list cursor/],
+    ['oversize', () => ({ tools: [], nextCursor: 'a'.repeat(2049) }), 1, /Invalid tool list cursor/],
+    ['too many pages', i => ({ tools: [], nextCursor: String(i) }), 32, /32 pages/],
+    ['duplicates', i => ({ tools: [echoTool], nextCursor: String(i) }), 2, /duplicate tool names/],
+    ['too many tools', i => ({ tools: Array.from({ length: 129 }, (_, j) => ({ ...echoTool, name: `echo_${i}_${j}` })),
+      nextCursor: String(i) }), 2, /more than 256/],
+    ['cumulative budget', i => ({ tools: [{ ...echoTool, name: `echo_${i}`, description: 'x'.repeat(1_050_000) }],
+      nextCursor: String(i) }), 2, /size limit/],
+  ];
+  for (const [name, next, count, error] of cases) await t.test(name, async sub => {
+    let requests = 0;
+    const f = await fixture(sub, { page: () => next(++requests) });
+    await assert.rejects(remoteExtension(f.url, options, remote => remote.list()), error);
+    assert.equal(requests, count);
+    assert(f.closed);
+  });
+  const f = await fixture(t, { openSseList: true });
+  await assert.rejects(remoteExtension(f.url, { ...options, timeoutMs: 500 }, remote => remote.list()), /timed out/);
+  assert(f.requests.some(r => r.method === 'tools/list'));
 });
 
 test('remote MCP bounds cumulative streamed response bytes', async t => {

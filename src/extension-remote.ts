@@ -264,17 +264,22 @@ export async function remoteExtension<T>(url: string, options: RemoteOptions, ru
           const tools: Tool[] = [];
           const names = new Set<string>();
           let cursor: string | undefined;
-          let pages = 0;
+          const cursors = new Set<string>();
+          const limit = options.mount ? 256 : MAX_TOOLS;
           do {
             const raw = await post('tools/list', cursor === undefined ? undefined : { cursor });
-            const limit = options.mount ? 256 : MAX_TOOLS;
-            if (++pages > 32 || (Array.isArray(raw?.tools) && tools.length + raw.tools.length > limit)) {
+            if (Array.isArray(raw?.tools) && tools.length + raw.tools.length > limit) {
               throw new RemoteError(`The extension lists more than ${limit} tools.`);
             }
             const page = ListToolsResultSchema.safeParse(raw);
             if (!page.success) throw new RemoteError('The extension returned an invalid tool list.');
             cursor = page.data.nextCursor;
             if (cursor !== undefined && !options.mount) throw new RemoteError('The extension must list all tools in a single response.');
+            if (cursor !== undefined) {
+              if (!cursor || cursor.length > 2048 || cursors.has(cursor)) throw new RemoteError('Invalid tool list cursor.');
+              if (cursors.size >= 31) throw new RemoteError('The tool list exceeds 32 pages.');
+              cursors.add(cursor);
+            }
             for (const tool of page.data.tools) {
               if (!(options.mount ? /^[a-z][a-z0-9_]{0,44}$/ : TOOL_NAME).test(tool.name)) throw new RemoteError('The extension returned an invalid tool name.');
               if (names.has(tool.name)) throw new RemoteError('The extension returned duplicate tool names.');

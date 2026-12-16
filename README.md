@@ -92,6 +92,20 @@ and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
 
+The interaction host can discover and call only seven Cable tools (`channels`,
+`channel_create`, `channel_update`, `channel_retire`, `channel_delete`,
+`lineup_add`, `lineup_reorder`) and two Cuelight tools (`list_nodes`, `play`).
+Other MCP clients see every tool their role and the upstream grant allow.
+Mount only versions that mark each tool with `_meta["mcp/role"]` set to
+`member` or `organizer`. Unclassified tools are unavailable.
+`cuelight_nodes` and `cuelight_play` were removed on 2026-12-16, without aliases.
+
+Use a different bearer and endpoint for each mount. Discovery follows up to
+32 pages (256 tools) in five seconds per mount. A failed listing hides only
+that mount; discovery retries after five seconds. Successful catalogs are
+cached for 30 seconds. The response limit is 2 MiB per upstream session.
+Calls have a 30-second deadline except for the imports described below.
+
 A separate `characterBridge` accepts the same fields, with its own service
 principal and key. Give it only the `character-screens` service role. It can
 request only `cuelight__list_nodes` and `cuelight__play` on a verified
