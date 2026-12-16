@@ -60,8 +60,9 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
         assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
         assert(!Object.hasOwn(params.arguments!, 'requesterProof'));
         calls.push(`${prefix}__${params.name}:${claims.via}:${claims.role}`);
-        const data = secure ? { items: [{ name: 'mbp-mars' }] }
-          : { channels: [{ name: 'DooM tv', number: 66, retired: false, description: 'omit from receipt' }] };
+        const data = secure ? { items: [{ name: 'mbp-mars' }] } : params.arguments?.offset === 50
+          ? { channels: [{ name: 'DooM tv', number: 66, retired: false, description: 'omit from receipt' }], nextOffset: 100 }
+          : { channels: [{ name: 'DooM tv', number: 3, retired: true }], nextOffset: 50 };
         return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
       });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: !secure });
@@ -144,15 +145,24 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   for (const name of ['cable__channel_create','cuelight__play']) assert((await signed(evaluation, name)).isError);
   assert((await signed(evaluation, 'cable__channels', { channelId: randomUUID() })).isError);
   assert((await signed(evaluation, 'cuelight__list_nodes', { cursor: 'unissued' })).isError);
+  const listing = (offset: number) => signed(evaluation, 'cable__channels', { offset });
+  assert((await listing(50)).isError);
+  const first = await signed(evaluation, 'cable__channels');
+  assert.equal(first.structuredContent?.nextOffset, 50);
+  assert((await signed(evaluation, 'cable__channels')).isError);
+  assert((await listing(100)).isError);
+  assert(!(await listing(50)).isError);
+  assert((await listing(50)).isError);
+  assert((await listing(100)).isError);
+  assert(!(await signed(evaluation, 'cuelight__list_nodes')).isError);
   for (const name of ['cable__channels','cuelight__list_nodes']) {
-    assert(!(await signed(evaluation, name)).isError);
     assert((await signed(evaluation, name)).isError);
     const record = store.get('eval-operation', `${hash(publicKey)}:${name}`);
     assert.match(JSON.stringify(record), name === 'cable__channels' ? /DooM tv/ : /mbp-mars/);
     assert.doesNotMatch(JSON.stringify(record), /omit from receipt/);
   }
   assert.deepEqual(calls, ['cable__channels:service:openclaw:organizer','cuelight__list_releases:oauth:member',
-    'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
+    'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
   offline = true;
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);

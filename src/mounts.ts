@@ -30,10 +30,13 @@ const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 // product releases. Other clients discover the full role/grant intersection.
 const chibaTools = [...screenTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
   'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete'];
-const guide = z.object({ channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })) });
-// One listing may span pages. A continuation must consume the most recent
-// server-issued cursor, and stops at the target or the traversal bound.
-const maxScreenPages = 32;
+const guide = z.object({
+  channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })),
+  nextOffset: z.int().positive().nullish(),
+});
+// Consume only the latest server-issued offset or cursor. Stop at the target
+// or the traversal bound, even when the upstream advertises another page.
+const maxListingPages = 32;
 const screenPage = z.object({
   items: z.array(z.object({ name: z.string() })),
   page: z.object({ nextCursor: z.string().max(2048).nullish() }).optional(),
@@ -187,7 +190,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
-          if (window?.catalog && Object.keys(args).some(key => name !== 'cuelight__list_nodes' || key !== 'cursor')) {
+          const continuation = name === 'cable__channels' ? 'offset' : 'cursor';
+          if (window?.catalog && Object.keys(args).some(key => key !== continuation)) {
             return fail('Only unfiltered listings are allowed.');
           }
           if (window?.screen && name === 'cuelight__play' &&
@@ -222,13 +226,15 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             }
             let page = 1;
             if (window && quota && !store.transaction(() => {
-              const previous = store.get<true | { page: number; next?: string }>('eval-operation', quota);
-              if ((window.screen || window.catalog) && name === 'cuelight__list_nodes') {
+              const previous = store.get<true | { page: number; next?: string | number }>('eval-operation', quota);
+              if (window.catalog || window.screen && name === 'cuelight__list_nodes') {
                 if (!previous) {
-                  if (args.cursor !== undefined) return false;
+                  if (args[continuation] !== undefined) return false;
                 } else {
-                  if (previous === true || !previous.next || previous.page >= maxScreenPages ||
-                      typeof args.cursor !== 'string' || hash(args.cursor) !== previous.next) return false;
+                  if (previous === true || !previous.next || previous.page >= maxListingPages) return false;
+                  const supplied = continuation === 'offset' ? args.offset :
+                    typeof args.cursor === 'string' ? hash(args.cursor) : undefined;
+                  if (supplied !== previous.next) return false;
                   page = previous.page + 1;
                 }
               } else if (previous) return false;
@@ -249,8 +255,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             if ((window?.screen || window?.catalog) && quota && !result.isError && result.content[0]?.type === 'text') {
               const data = result.structuredContent ?? JSON.parse(result.content[0].text);
               if (name === 'cable__channels') {
-                const channel = guide.parse(data).channels.find(row => !row.retired && row.name === 'DooM tv');
-                store.put('eval-operation', quota, { correlation: jti, channel }, window.expiresAt);
+                const { channels, nextOffset } = guide.parse(data);
+                const channel = channels.find(row => !row.retired && row.name === 'DooM tv');
+                const next = !channel && nextOffset && nextOffset > (Number(args.offset) || 0) ? nextOffset : undefined;
+                store.put('eval-operation', quota, { correlation: jti, channel, page, next }, window.expiresAt);
               } else if (name === 'cuelight__play') {
                 store.put('eval-operation', quota, { correlation: jti, ...playback.parse(data) }, window.expiresAt);
               } else {
