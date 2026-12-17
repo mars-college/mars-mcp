@@ -24,6 +24,8 @@ const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}
   screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional(),
   lifecycle: z.literal(true).optional(),
   catalog: z.literal(true).optional() }).refine(window => [window.catalog, window.screen, window.lifecycle].filter(Boolean).length <= 1);
+// Passed directly by the disposable harness. Not expressible in env or JSON.
+export const isolatedLifecycle = Symbol('isolated Cable lifecycle');
 const lifecycleTools = ['cable__channel_create', 'cable__channel_retire', 'cable__channel_delete'];
 const lifecycleResult = z.object({ channelId: z.uuid(), version: z.int() });
 const screenTools = ['cuelight__list_nodes', 'cuelight__play'];
@@ -63,7 +65,7 @@ export interface Mounts {
 // A community submission can never supply this configuration, receive a real
 // Discord subject or select an address for a first-party request.
 export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: AuthStore, people: PeopleNames,
-  changed: () => void, discord: typeof fetch = fetch): Mounts | undefined {
+  changed: () => void, discord: typeof fetch = fetch, capability?: typeof isolatedLifecycle): Mounts | undefined {
   if (env.MARS_MCP_MOUNTS === undefined) return;
   try {
     const settings = configSchema.parse(JSON.parse(env.MARS_MCP_MOUNTS));
@@ -96,7 +98,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     }
     const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
     // Only a disposable, in-process lab may exercise destructive operations.
-    if (fixture?.lifecycle && config.databasePath !== ':memory:') throw new Error();
+    if (fixture?.lifecycle && (capability !== isolatedLifecycle || config.databasePath !== ':memory:')) throw new Error();
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();

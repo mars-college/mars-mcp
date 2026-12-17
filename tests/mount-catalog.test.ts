@@ -13,7 +13,9 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
-import { hash, now, secret } from '../src/auth-store.js';
+import { AuthStore, hash, now, secret } from '../src/auth-store.js';
+import { createMounts, isolatedLifecycle } from '../src/mounts.js';
+import { createPeopleNames } from '../src/people-names.js';
 
 const spki = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
 
@@ -98,15 +100,16 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     fetchDiscord: async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }) });
   const http = app.listen(0, '127.0.0.1'); await once(http, 'listening');
   const address = http.address(); assert(address && typeof address !== 'string');
+  const endpoint = new URL(`http://127.0.0.1:${address.port}/mcp`);
   const clients: Client[] = [];
   t.after(async () => {
     await Promise.all(clients.map(c => c.close()));
     toolChanges?.close(); http.closeAllConnections(); http.close(); store.close();
   });
-  async function connect(token: string, port = address.port) {
+  async function connect(token: string) {
     const client = new Client({ name: 'catalog', version: '1' });
     clients.push(client);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
+    await client.connect(new StreamableHTTPClientTransport(endpoint, {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
     }));
     return client;
@@ -117,7 +120,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const [chiba, member, organizer, evaluation] = await Promise.all([
     connect(hostToken), connect(oauth(['mars-2027'])), connect(oauth(['organizer'])), connect(temporary),
   ]);
-  async function catalog(client: Client) {
+  async function catalog(client: Pick<Client, 'listTools'>) {
     const { tools } = await client.listTools();
     return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
   }
@@ -127,7 +130,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   assert.deepEqual(await catalog(member), common);
   assert.deepEqual(await catalog(organizer), [...common, 'cable__channel_audit','cuelight__screenshot'].sort());
   assert.deepEqual(await catalog(evaluation), ['cable__channels','cuelight__list_nodes']);
-  function signed(client: Client, name: string, args = {}) {
+  function signed(client: Pick<Client, 'callTool'>, name: string, args = {}) {
     const encoded = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', sub: memberId, op: name,
       hash: hash(JSON.stringify(args)), iat: now(), exp: now() + 30, jti: randomUUID() })).toString('base64url');
     const signature = sign(null, Buffer.from(encoded), (client === chiba ? host : fixture).privateKey);
@@ -151,7 +154,8 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const listing = (offset: number) => signed(evaluation, 'cable__channels', { offset });
   assert((await listing(50)).isError);
   const first = await signed(evaluation, 'cable__channels');
-  assert.equal(first.structuredContent?.nextOffset, 50);
+  assert(first.structuredContent && typeof first.structuredContent === 'object' && 'nextOffset' in first.structuredContent);
+  assert.equal(first.structuredContent.nextOffset, 50);
   assert((await signed(evaluation, 'cable__channels')).isError);
   assert((await listing(100)).isError);
   assert(!(await listing(50)).isError);
@@ -166,13 +170,23 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   }
   assert.deepEqual(calls, ['cable__channels:service:openclaw:organizer','cuelight__list_releases:oauth:member',
     'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
-  const life = createApp(config, { mountsEnv: { ...env, MARS_MCP_EVAL: JSON.stringify({
-    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, lifecycle: true }) },
-    fetchDiscord: async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }) });
-  const lab = life.app.listen(0, '127.0.0.1'); await once(lab, 'listening');
-  const bound = lab.address(); assert(bound && typeof bound !== 'string');
-  t.after(() => { life.toolChanges?.close(); lab.closeAllConnections(); lab.close(); life.store.close(); });
-  const lifecycle = await connect(temporary, bound.port);
+  const mountsEnv = { ...env, MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, lifecycle: true }) };
+  // Even with AUTH_DATABASE_PATH=:memory: the production entrypoint cannot
+  // activate the destructive fixture via MARS_MCP_EVAL.
+  assert.throws(() => createApp(config, { mountsEnv }), /Invalid MCP mount/);
+  const lab = new AuthStore(':memory:');
+  t.after(() => lab.close());
+  const grant = createMounts(mountsEnv, config, lab, createPeopleNames({}), () => {},
+    async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }), isolatedLifecycle);
+  const target = grant?.evaluation(`Bearer ${temporary}`);
+  assert(target);
+  const lifecycle = {
+    async listTools() { return { tools: await target.list() }; },
+    callTool({ name, arguments: args }: { name: string; arguments: Record<string, unknown> }) {
+      return target.call(name, args, AbortSignal.timeout(5000));
+    },
+  };
   const create = 'cable__channel_create', retire = 'cable__channel_retire', remove = 'cable__channel_delete';
   assert.deepEqual(await catalog(lifecycle), [create, remove, retire]);
   const testName = { name: 'chiba-test-dm-dispatch-1234abcd' };
