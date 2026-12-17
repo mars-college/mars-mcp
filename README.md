@@ -92,9 +92,10 @@ and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
 
-The interaction host can discover and call only seven Cable tools (`channels`,
+The interaction host can discover and call only nine Cable tools (`channels`,
 `channel_create`, `channel_update`, `channel_retire`, `channel_delete`,
-`lineup_add`, `lineup_reorder`) and two Cuelight tools (`list_nodes`, `play`).
+`lineup_add`, `lineup_reorder`, `tune`, `now_playing`) and two Cuelight tools
+(`list_nodes`, `play`).
 Other MCP clients see every tool their role and the upstream grant allow.
 Mount only versions that mark each tool with `_meta["mcp/role"]` set to
 `member` or `organizer`. Unclassified tools are unavailable.
@@ -118,6 +119,10 @@ and a separate delegation-only bearer. The mount connects to 127.0.0.1 on
 that port, authenticating the configured hostname against that CA. Do not give
 Mars an operator token. The product filters the catalog by grant; Mars hides
 organizer tools from member and service discovery.
+
+Use `cable__tune` with a screen `node` and either a `channel` number or name,
+or a `direction` (`up`, `down`, `guide`). Check `cable__now_playing {node}`
+for the screen's reported state. A pending tune is not confirmed playback.
 
 Use `cuelight__list_nodes` to find the exact screen name (`items`, then
 `page.nextCursor`), and `cuelight__play {node,url}` for a requested video

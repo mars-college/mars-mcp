@@ -14,7 +14,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
 import { AuthStore, hash, now, secret } from '../src/auth-store.js';
-import { createMounts, isolatedLifecycle } from '../src/mounts.js';
+import { createMounts, isolatedLifecycle, isolatedTune } from '../src/mounts.js';
 import { createPeopleNames } from '../src/people-names.js';
 
 const spki = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
@@ -28,12 +28,20 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const delegate = generateKeyPairSync('ed25519'), host = generateKeyPairSync('ed25519'), fixture = generateKeyPairSync('ed25519');
   const hostToken = secret(), temporary = secret(), memberId = '123456789012345678';
   const products = {
-    cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder','skins','channel_audit'],
+    cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder',
+      'tune','now_playing','skins','channel_audit'],
     cuelight: ['list_nodes','play','list_releases','list_assets','screenshot'],
   };
   let offline = false;
   const calls: string[] = [];
   const channelId = randomUUID();
+  const tune = 'cable__tune', playing = 'cable__now_playing';
+  const annotations = {
+    tune: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    now_playing: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  };
+  const targetScreen = { node: 'mars37' }, selection = { ...targetScreen, channel: 'DooM tv' };
+  const report = { ...targetScreen, nodeId: randomUUID(), state: 'playing', confirmed: true, channel: { number: 66, name: 'DooM tv' } };
   async function product(prefix: keyof typeof products) {
     const bearer = secret(), secure = prefix === 'cuelight';
     const listener: RequestListener = async (request, response) => {
@@ -48,6 +56,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
       server.setRequestHandler(ListToolsRequestSchema, ({ params }) => {
         const names = products[prefix];
         const tools = names.map((name): Tool => ({ name, inputSchema: { type: 'object', additionalProperties: false },
+          annotations: name === 'tune' || name === 'now_playing' ? annotations[name] : undefined,
           _meta: { 'mcp/role': name === names.at(-1) ? 'organizer' : 'member' } }));
         if (!params?.cursor) return { tools: [tools[0]!, { name: 'unclassified', inputSchema: { type: 'object' } }],
           nextCursor: prefix + '-more' };
@@ -63,7 +72,8 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
         assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
         assert(!Object.hasOwn(params.arguments!, 'requesterProof'));
         calls.push(`${prefix}__${params.name}:${claims.via}:${claims.role}`);
-        const data = params.name === 'channel_create' ? { channelId, version: 1 }
+        const data = params.name === 'tune' || params.name === 'now_playing' ? report
+          : params.name === 'channel_create' ? { channelId, version: 1 }
           : params.name === 'channel_retire' ? { channelId, version: 2 }
           : secure ? { items: [{ name: 'mbp-mars' }] } : params.arguments?.offset === 50
           ? { channels: [{ name: 'DooM tv', number: 66, retired: false, description: 'omit from receipt' }], nextOffset: 100 }
@@ -124,7 +134,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     const { tools } = await client.listTools();
     return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
   }
-  const active = [...products.cable.slice(0,7).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play'].sort();
+  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play'].sort();
   const common = [...active, 'cable__skins', 'cuelight__list_releases', 'cuelight__list_assets'].sort();
   assert.deepEqual(await catalog(chiba), active);
   assert.deepEqual(await catalog(member), common);
@@ -205,6 +215,42 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   assert(!(await signed(lifecycle, remove, { channelId, version: 2 })).isError);
   assert((await signed(lifecycle, remove, { channelId, version: 2 })).isError);
   assert.deepEqual(calls.slice(6), [create, retire, remove].map(name => `${name}:eval:member`));
+  const hostTools = (await chiba.listTools()).tools;
+  for (const [name, args, hints] of [[tune, selection, annotations.tune], [playing, targetScreen, annotations.now_playing]] as const) {
+    const tool = hostTools.find(t => t.name === name)!;
+    assert.deepEqual(tool.annotations, hints);
+    const proof = tool.inputSchema.properties?.requesterProof;
+    assert(proof && typeof proof === 'object' && 'readOnly' in proof && proof.readOnly === true);
+    assert((await chiba.callTool({ name, arguments: args })).isError);
+    assert((await signed(evaluation, name, args)).isError);
+    assert.deepEqual((await signed(chiba, name, args)).structuredContent, report);
+  }
+  assert.deepEqual(calls.slice(-2), [tune, playing].map(name => `${name}:service:openclaw:member`));
+  const tuneEnv = { ...env, MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, tune: selection }) };
+  assert.throws(() => createApp(config, { mountsEnv: tuneEnv }), /Invalid MCP mount/);
+  const tunes = createMounts(tuneEnv, config, lab, createPeopleNames({}), () => {},
+    async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }), isolatedTune)!.evaluation(`Bearer ${temporary}`)!;
+  assert.deepEqual((await tunes.list()).map(t => t.name).sort(), [playing, tune]);
+  const labClient = { callTool: ({ name, arguments: args }: { name: string; arguments: Record<string, unknown> }) =>
+    tunes.call(name, args, AbortSignal.timeout(5000)) };
+  for (const input of [{ ...selection, node: 'other' }, { ...selection, channel: 2 },
+    { ...selection, direction: 'guide' }, { ...targetScreen, direction: 'down' }]) {
+    assert((await signed(labClient, tune, input)).isError);
+  }
+  assert((await signed(labClient, playing, { node: 'other' })).isError);
+  assert((await signed(labClient, create, testName)).isError);
+  const correlations = new Set();
+  for (const [op, args, suffix] of [[tune, selection, ''], [playing, targetScreen, ''],
+    [tune, { ...targetScreen, direction: 'guide' }, ':guide']] as const) {
+    assert(!(await signed(labClient, op, args)).isError);
+    assert((await signed(labClient, op, args)).isError);
+    const record = lab.get<{correlation: string}>('eval-operation', `${hash(publicKey)}:${op}${suffix}`);
+    assert(record?.correlation);
+    correlations.add(record.correlation);
+  }
+  assert.equal(correlations.size, 3);
+  assert.deepEqual(calls.slice(-3), [tune, playing, tune].map(name => `${name}:eval:member`));
   offline = true;
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);

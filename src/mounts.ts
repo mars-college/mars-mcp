@@ -23,9 +23,13 @@ const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}
   publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
   screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional(),
   lifecycle: z.literal(true).optional(),
-  catalog: z.literal(true).optional() }).refine(window => [window.catalog, window.screen, window.lifecycle].filter(Boolean).length <= 1);
+  tune: z.strictObject({ node: z.string().min(1), channel: z.union([z.int().positive(), z.string().min(1)]) }).optional(),
+  catalog: z.literal(true).optional() }).refine(window =>
+    [window.catalog, window.screen, window.lifecycle, window.tune].filter(Boolean).length <= 1);
 // Passed directly by the disposable harness. Not expressible in env or JSON.
 export const isolatedLifecycle = Symbol('isolated Cable lifecycle');
+export const isolatedTune = Symbol('isolated Cable tuning');
+const tuneTools = ['cable__tune', 'cable__now_playing'];
 const lifecycleTools = ['cable__channel_create', 'cable__channel_retire', 'cable__channel_delete'];
 const lifecycleResult = z.object({ channelId: z.uuid(), version: z.int() });
 const screenTools = ['cuelight__list_nodes', 'cuelight__play'];
@@ -33,7 +37,7 @@ const cableFixture = ['cable__channels', 'cable__channel_create'];
 const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 // Chiba's prompt and dispatcher share the same ceiling, independent of new
 // product releases. Other clients discover the full role/grant intersection.
-const chibaTools = [...screenTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
+const chibaTools = [...screenTools, ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
   'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete'];
 const guide = z.object({
   channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })),
@@ -65,7 +69,8 @@ export interface Mounts {
 // A community submission can never supply this configuration, receive a real
 // Discord subject or select an address for a first-party request.
 export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: AuthStore, people: PeopleNames,
-  changed: () => void, discord: typeof fetch = fetch, capability?: typeof isolatedLifecycle): Mounts | undefined {
+  changed: () => void, discord: typeof fetch = fetch,
+  capability?: typeof isolatedLifecycle | typeof isolatedTune): Mounts | undefined {
   if (env.MARS_MCP_MOUNTS === undefined) return;
   try {
     const settings = configSchema.parse(JSON.parse(env.MARS_MCP_MOUNTS));
@@ -99,6 +104,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
     // Only a disposable, in-process lab may exercise destructive operations.
     if (fixture?.lifecycle && (capability !== isolatedLifecycle || config.databasePath !== ':memory:')) throw new Error();
+    if (fixture?.tune && (capability !== isolatedTune || config.databasePath !== ':memory:')) throw new Error();
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
@@ -170,7 +176,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const limitedTools = window?.lifecycle ? lifecycleTools : window?.catalog ? catalogFixture : character || window?.screen ? screenTools
+      const limitedTools = window?.tune ? tuneTools : window?.lifecycle ? lifecycleTools
+        : window?.catalog ? catalogFixture : character || window?.screen ? screenTools
         : window ? cableFixture : service ? chibaTools : undefined;
       const allowed = (tool: Tool, organizer: boolean) => {
         const role = tool._meta?.['mcp/role'];
@@ -197,6 +204,12 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          const guideRequest = window?.tune && args.direction === 'guide';
+          if (window?.tune && (args.node !== window.tune.node ||
+              (name === 'cable__now_playing' ? Object.keys(args).length !== 1 :
+                Object.keys(args).length !== 2 || !guideRequest && args.channel !== window.tune.channel))) {
+            return fail('Only the evaluation screen, channel and guide are allowed.');
+          }
           const continuation = name === 'cable__channels' ? 'offset' : 'cursor';
           if (window?.catalog && Object.keys(args).some(key => key !== continuation)) {
             return fail('Only unfiltered listings are allowed.');
@@ -226,7 +239,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               correlation: jti, name: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : null,
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
             } : undefined;
-            const quota = window && hash(window.publicKey) + ':' + name;
+            const quota = window && hash(window.publicKey) + ':' + name + (guideRequest ? ':guide' : '');
             if (window?.lifecycle) {
               if (name === 'cable__channel_create') {
                 if (Object.keys(args).length !== 1 || typeof args.name !== 'string' ||
@@ -257,7 +270,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                   page = previous.page + 1;
                 }
               } else if (previous) return false;
-              store.put('eval-operation', quota, receipt ?? true, window.expiresAt);
+              store.put('eval-operation', quota, window.tune ? { correlation: jti } : receipt ?? true, window.expiresAt);
               return true;
             })) return fail('Evaluation operation already used.');
             const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
