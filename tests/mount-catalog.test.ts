@@ -251,6 +251,20 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   }
   assert.equal(correlations.size, 3);
   assert.deepEqual(calls.slice(-3), [tune, playing, tune].map(name => `${name}:eval:member`));
+  const stepEnv = { ...env, MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, tune: { ...selection, steps: true } }) };
+  assert.throws(() => createApp(config, { mountsEnv: stepEnv }), /Invalid MCP mount/);
+  const steps = createMounts(stepEnv, config, lab, createPeopleNames({}), () => {},
+    async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }), isolatedTune)!.evaluation(`Bearer ${temporary}`)!;
+  const stepClient = { callTool: ({ name, arguments: args }: { name: string; arguments: Record<string, unknown> }) =>
+    steps.call(name, args, AbortSignal.timeout(5000)) };
+  for (const direction of ['up', 'down']) {
+    assert((await signed(stepClient, tune, { node: 'other', direction })).isError);
+    assert(!(await signed(stepClient, tune, { ...targetScreen, direction })).isError);
+    assert((await signed(stepClient, tune, { ...targetScreen, direction })).isError);
+  }
+  assert((await signed(stepClient, tune, { ...targetScreen, direction: 'next' })).isError);
+  assert.deepEqual(calls.slice(-2), [tune, tune].map(name => `${name}:eval:member`));
   offline = true;
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);

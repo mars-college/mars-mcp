@@ -23,7 +23,8 @@ const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}
   publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
   screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional(),
   lifecycle: z.literal(true).optional(),
-  tune: z.strictObject({ node: z.string().min(1), channel: z.union([z.int().positive(), z.string().min(1)]) }).optional(),
+  tune: z.strictObject({ node: z.string().min(1), channel: z.union([z.int().positive(), z.string().min(1)]),
+    steps: z.literal(true).optional() }).optional(),
   catalog: z.literal(true).optional() }).refine(window =>
     [window.catalog, window.screen, window.lifecycle, window.tune].filter(Boolean).length <= 1);
 // Passed directly by the disposable harness. Not expressible in env or JSON.
@@ -204,11 +205,12 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
-          const guideRequest = window?.tune && args.direction === 'guide';
+          const direction = window?.tune && (args.direction === 'guide' ||
+            window.tune.steps && (args.direction === 'up' || args.direction === 'down')) ? args.direction : undefined;
           if (window?.tune && (args.node !== window.tune.node ||
               (name === 'cable__now_playing' ? Object.keys(args).length !== 1 :
-                Object.keys(args).length !== 2 || !guideRequest && args.channel !== window.tune.channel))) {
-            return fail('Only the evaluation screen, channel and guide are allowed.');
+                Object.keys(args).length !== 2 || !direction && args.channel !== window.tune.channel))) {
+            return fail('Outside the evaluation grant.');
           }
           const continuation = name === 'cable__channels' ? 'offset' : 'cursor';
           if (window?.catalog && Object.keys(args).some(key => key !== continuation)) {
@@ -239,7 +241,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               correlation: jti, name: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : null,
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
             } : undefined;
-            const quota = window && hash(window.publicKey) + ':' + name + (guideRequest ? ':guide' : '');
+            const quota = window && hash(window.publicKey) + ':' + name + (direction ? ':' + direction : '');
             if (window?.lifecycle) {
               if (name === 'cable__channel_create') {
                 if (Object.keys(args).length !== 1 || typeof args.name !== 'string' ||
