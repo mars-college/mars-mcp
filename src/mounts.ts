@@ -22,7 +22,10 @@ const discordId = z.string().regex(/^\d{17,20}$/);
 const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}$/),
   publicKey: z.string(), memberId: discordId, expiresAt: z.int(),
   screen: z.strictObject({ url: z.url({ protocol: /^https$/ }).max(2048) }).optional(),
-  catalog: z.literal(true).optional() }).refine(window => !window.catalog || !window.screen);
+  lifecycle: z.literal(true).optional(),
+  catalog: z.literal(true).optional() }).refine(window => [window.catalog, window.screen, window.lifecycle].filter(Boolean).length <= 1);
+const lifecycleTools = ['cable__channel_create', 'cable__channel_retire', 'cable__channel_delete'];
+const lifecycleResult = z.object({ channelId: z.uuid(), version: z.int() });
 const screenTools = ['cuelight__list_nodes', 'cuelight__play'];
 const cableFixture = ['cable__channels', 'cable__channel_create'];
 const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
@@ -92,6 +95,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       return member.pending ? null : member;
     }
     const fixture = env.MARS_MCP_EVAL === undefined ? undefined : evalWindow.parse(JSON.parse(env.MARS_MCP_EVAL));
+    // Only a disposable, in-process lab may exercise destructive operations.
+    if (fixture?.lifecycle && config.databasePath !== ':memory:') throw new Error();
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
@@ -163,7 +168,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const limitedTools = window?.catalog ? catalogFixture : character || window?.screen ? screenTools
+      const limitedTools = window?.lifecycle ? lifecycleTools : window?.catalog ? catalogFixture : character || window?.screen ? screenTools
         : window ? cableFixture : service ? chibaTools : undefined;
       const allowed = (tool: Tool, organizer: boolean) => {
         const role = tool._meta?.['mcp/role'];
@@ -220,6 +225,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
             } : undefined;
             const quota = window && hash(window.publicKey) + ':' + name;
+            if (window?.lifecycle) {
+              if (name === 'cable__channel_create') {
+                if (Object.keys(args).length !== 1 || typeof args.name !== 'string' ||
+                    !/^chiba-test-(dm|channel)-(direct|dispatch)-[a-f0-9]{8}$/.test(args.name)) return fail('Expected a test channel.');
+              } else {
+                const retiring = name === 'cable__channel_retire';
+                const prior = retiring ? 'cable__channel_create' : 'cable__channel_retire';
+                const target = store.get<{ channelId?: string }>('eval-operation', `${hash(window.publicKey)}:${prior}`);
+                if (!target?.channelId || args.channelId !== target.channelId || args.version !== (retiring ? 1 : 2) ||
+                    Object.keys(args).length !== 2) return fail('Only the unchanged test channel is allowed.');
+              }
+            }
             if (window?.screen && name === 'cuelight__play' &&
                 !store.get<{ listed: boolean }>('eval-operation', `${hash(window.publicKey)}:cuelight__list_nodes`)?.listed) {
               return fail('List the QA screen first.');
@@ -252,6 +269,12 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
             const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: importing ? 250_000 : 30_000,
               mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+            if (window?.lifecycle && quota && !result.isError && name !== 'cable__channel_delete') {
+              const { channelId, version } = lifecycleResult.parse(result.structuredContent);
+              if (version === (receipt ? 1 : 2) && (receipt || channelId === args.channelId)) {
+                store.put('eval-operation', quota, { correlation: jti, channelId }, window.expiresAt);
+              }
+            }
             if ((window?.screen || window?.catalog) && quota && !result.isError && result.content[0]?.type === 'text') {
               const data = result.structuredContent ?? JSON.parse(result.content[0].text);
               if (name === 'cable__channels') {

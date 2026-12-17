@@ -31,6 +31,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   };
   let offline = false;
   const calls: string[] = [];
+  const channelId = randomUUID();
   async function product(prefix: keyof typeof products) {
     const bearer = secret(), secure = prefix === 'cuelight';
     const listener: RequestListener = async (request, response) => {
@@ -60,7 +61,9 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
         assert.equal(claims.hash, hash(JSON.stringify(params.arguments)));
         assert(!Object.hasOwn(params.arguments!, 'requesterProof'));
         calls.push(`${prefix}__${params.name}:${claims.via}:${claims.role}`);
-        const data = secure ? { items: [{ name: 'mbp-mars' }] } : params.arguments?.offset === 50
+        const data = params.name === 'channel_create' ? { channelId, version: 1 }
+          : params.name === 'channel_retire' ? { channelId, version: 2 }
+          : secure ? { items: [{ name: 'mbp-mars' }] } : params.arguments?.offset === 50
           ? { channels: [{ name: 'DooM tv', number: 66, retired: false, description: 'omit from receipt' }], nextOffset: 100 }
           : { channels: [{ name: 'DooM tv', number: 3, retired: true }], nextOffset: 50 };
         return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
@@ -100,10 +103,10 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     await Promise.all(clients.map(c => c.close()));
     toolChanges?.close(); http.closeAllConnections(); http.close(); store.close();
   });
-  async function connect(token: string) {
+  async function connect(token: string, port = address.port) {
     const client = new Client({ name: 'catalog', version: '1' });
     clients.push(client);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`), {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
     }));
     return client;
@@ -163,6 +166,31 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   }
   assert.deepEqual(calls, ['cable__channels:service:openclaw:organizer','cuelight__list_releases:oauth:member',
     'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
+  const life = createApp(config, { mountsEnv: { ...env, MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, lifecycle: true }) },
+    fetchDiscord: async () => Response.json({ user: { id: memberId, username: 'fixture' }, roles }) });
+  const lab = life.app.listen(0, '127.0.0.1'); await once(lab, 'listening');
+  const bound = lab.address(); assert(bound && typeof bound !== 'string');
+  t.after(() => { life.toolChanges?.close(); lab.closeAllConnections(); lab.close(); life.store.close(); });
+  const lifecycle = await connect(temporary, bound.port);
+  const create = 'cable__channel_create', retire = 'cable__channel_retire', remove = 'cable__channel_delete';
+  assert.deepEqual(await catalog(lifecycle), [create, remove, retire]);
+  const testName = { name: 'chiba-test-dm-dispatch-1234abcd' };
+  roles = [];
+  assert((await signed(lifecycle, create, testName)).isError);
+  roles = ['1'];
+  assert((await signed(lifecycle, create, { name: 'DooM tv' })).isError);
+  assert((await signed(lifecycle, retire, { channelId, version: 1 })).isError);
+  assert(!(await signed(lifecycle, create, testName)).isError);
+  assert((await signed(lifecycle, create, testName)).isError);
+  assert((await signed(lifecycle, retire, { channelId: randomUUID(), version: 1 })).isError);
+  assert((await signed(lifecycle, retire, { channelId, version: 1, restore: true })).isError);
+  assert((await signed(lifecycle, remove, { channelId, version: 2 })).isError);
+  assert(!(await signed(lifecycle, retire, { channelId, version: 1 })).isError);
+  assert((await signed(lifecycle, remove, { channelId, version: 3 })).isError);
+  assert(!(await signed(lifecycle, remove, { channelId, version: 2 })).isError);
+  assert((await signed(lifecycle, remove, { channelId, version: 2 })).isError);
+  assert.deepEqual(calls.slice(6), [create, retire, remove].map(name => `${name}:eval:member`));
   offline = true;
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);
