@@ -2,6 +2,7 @@ import { createApp } from './app.js';
 import { loadAuthConfig, discordConfigured, servicePrincipalWarnings } from './auth-config.js';
 import { DiscordArchive, discordArchiveEnvironment } from './discord-archive.js';
 import { DiscordDigest, discordDigestEnvironment } from './discord-digest.js';
+import { Lights, lightsEnvironment } from './lights.js';
 
 const host = process.env.BIND_HOST?.trim() || '127.0.0.1';
 const portValue = process.env.PORT?.trim() || '4400';
@@ -23,6 +24,7 @@ const { app, store, extensions, toolChanges } = createApp(config, {
   calendarEnv: process.env,
   discordArchive,
   discordDigest,
+  lights: (() => { const options = lightsEnvironment(process.env); return options ? new Lights(options) : undefined; })(),
   peopleNamesEnv: process.env,
   extensionsEnv: process.env,
   mountsEnv: process.env,

@@ -352,7 +352,8 @@ test('Discord REST backfill, poll and ranked MCP search reconcile edits and dele
     MARS_DISCORD_ARCHIVE_PATH: join(dir, 'discord.sqlite'), DISCORD_BOT_TOKEN: 'fixture-bot-token',
     MARS_DISCORD_PUBLIC_CHANNELS: JSON.stringify([PUBLIC, EXCLUDED]), MARS_DISCORD_EXCLUDED_CHANNELS: JSON.stringify([EXCLUDED]),
   })!;
-  const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
+  // fullReconcileMs 0: every poll re-reads whole channels, so edits and deletions of old messages show at once.
+  const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock, fullReconcileMs: 0 });
   t.after(() => archive.close());
   await archive.poll();
   assert.equal(pageRequests.filter(([id]) => id === PUBLIC).length, 2);

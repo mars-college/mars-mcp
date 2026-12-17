@@ -28,6 +28,7 @@ import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
 import { createMounts } from './mounts.js';
 import { createDriveTools, registerDriveTools } from './drive-tools.js';
+import { registerLightsTools, type Lights } from './lights.js';
 
 const VERSION = '0.1.0';
 const SERVICE = 'mars-mcp';
@@ -39,6 +40,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   peopleNamesEnv?: NodeJS.ProcessEnv;
   fetchCalendarWrite?: typeof fetch;
   discordDigest?: DiscordDigest;
+  lights?: Lights;
   avatarDir?: string;
   extensionsEnv?: NodeJS.ProcessEnv;
   mountsEnv?: NodeJS.ProcessEnv;
@@ -157,6 +159,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
       registerDriveTools(server, req.auth!, drive);
       if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
       registerPeopleNames(server, req.auth!, peopleNames);
+      if (options.lights) registerLightsTools(server, req.auth!, options.lights);
     }
     const transport = !fixture && (extensions || mounts)
       ? extensionsTransport(server, req.auth!, extensions, req.body, mounts)

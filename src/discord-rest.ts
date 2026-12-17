@@ -6,9 +6,11 @@ const permissions = z.string().regex(/^\d+$/).transform(BigInt);
 const roles = z.array(z.object({ id: DiscordId, permissions }));
 const channels = z.array(z.object({ id: DiscordId, name: z.string(), type: z.number(), parent_id: DiscordId.nullish(),
   permission_overwrites: z.array(z.object({ id: DiscordId, type: z.union([z.literal(0), z.literal(1)]), allow: permissions, deny: permissions })).optional(),
+  last_message_id: DiscordId.nullish().catch(null),
 }));
 const thread = z.object({ id: DiscordId, name: z.string(), type: z.union([z.literal(10), z.literal(11), z.literal(12)]),
   parent_id: DiscordId, thread_metadata: z.object({ archive_timestamp: z.string().datetime({ offset: true }) }),
+  last_message_id: DiscordId.nullish().catch(null),
 });
 const activeThreads = z.object({ threads: z.array(thread) });
 const archivedThreads = activeThreads.extend({ has_more: z.boolean() });
@@ -41,6 +43,30 @@ interface ChannelScope {
   excluded: ReadonlySet<string>;
   publicChannels: ReadonlySet<string>;
   includedCategories?: ReadonlySet<string>;
+  /** Archive every channel and thread the bot can read, not only the included categories. */
+  allChannels?: boolean;
+  /** Service names that read every archived channel; other services keep the category/public scope. */
+  fullServices?: ReadonlySet<string>;
+  /** Discord role IDs that make a channel "members" rather than "private" when @everyone cannot read it. */
+  audienceRoles?: readonly string[];
+  /** ISO time: threads archived before it cannot hold newer messages and are skipped. */
+  since?: string;
+}
+
+/** Who can read a channel: everyone in the server, holders of the audience roles, or fewer people. */
+export type Audience = 'public' | 'members' | 'private';
+
+export interface ChannelInfo {
+  id: string;
+  name: string;
+  type: number;
+  parentId?: string;
+  parentName?: string;
+  category?: string;
+  categoryId?: string;
+  audience: Audience;
+  /** Newest message ID Discord reports: null for an empty channel, undefined when unknown. */
+  lastMessageId?: string | null;
 }
 
 interface GuildSnapshot {
@@ -50,8 +76,12 @@ interface GuildSnapshot {
   botChannels: ReadonlyMap<string, string>;
   serviceChannels: ReadonlyMap<string, string>;
   threads: ReadonlyMap<string, Thread>;
+  info: ReadonlyMap<string, ChannelInfo>;
+  categories: ReadonlyMap<string, string>;
   until: number;
 }
+
+const ARCHIVED_THREADS_TTL = 10 * 60_000;
 
 function readableChannels(guildId: string, snapshot: Pick<GuildSnapshot, 'owner' | 'roles' | 'channels'>,
   id: string, member: Member): Map<string, bigint> {
@@ -92,7 +122,8 @@ export class DiscordRest {
   private snapshot?: GuildSnapshot;
   private loading?: Promise<GuildSnapshot>;
   private retryAt = 0;
-  private readonly visible = new Map<string, { snapshot: GuildSnapshot; until: number; channels: Promise<ReadonlyMap<string, string>> }>();
+  private archivedThreads?: { until: number; parents: Set<string>; items: Map<string, Thread> };
+  private readonly visible =new Map<string, { snapshot: GuildSnapshot; until: number; channels: Promise<ReadonlyMap<string, string>> }>();
 
   constructor(private readonly guildId: string, private readonly token: string, private readonly scope: ChannelScope,
     private readonly fetchRest = fetch, private readonly clock = Date.now) {}
@@ -133,28 +164,46 @@ export class DiscordRest {
       const [id, details, guildRoles, guildChannels] = await Promise.all([
         this.botId, this.get(base, guild, signal), this.get(`${base}/roles`, roles, signal), this.get(`${base}/channels`, channels, signal),
       ]);
-      const { includedCategories, excluded, publicChannels } = this.scope;
+      const { includedCategories, excluded, publicChannels, allChannels } = this.scope;
+      const inCategories = (channel: Channel) => includedCategories !== undefined
+        && channel.parent_id != null && includedCategories.has(channel.parent_id);
       const data = { owner: details.owner_id, roles: new Map(guildRoles.map(role => [role.id, role.permissions])),
         channels: guildChannels.filter(channel => (MESSAGE_TYPES.has(channel.type) || THREAD_PARENT_TYPES.has(channel.type))
           && channel.permission_overwrites !== undefined && !excluded.has(channel.id)
-          && (includedCategories === undefined || (channel.parent_id != null && includedCategories.has(channel.parent_id)))) };
+          && (allChannels || includedCategories === undefined || inCategories(channel))) };
       if (!data.roles.has(this.guildId)) throw new Error('Discord guild is missing its everyone role');
+      const categories = new Map(guildChannels.filter(channel => channel.type === 4).map(channel => [channel.id, channel.name]));
       const bot = await this.get(`${base}/members/${id}`, member, signal);
       const readable = readableChannels(this.guildId, data, id, bot);
+      const everyone = readableChannels(this.guildId, data, '0', { roles: [] });
+      const members = readableChannels(this.guildId, data, '0', { roles: [...(this.scope.audienceRoles ?? [])] });
+      const audienceOf = (channelId: string): Audience => everyone.has(channelId) ? 'public' : members.has(channelId) ? 'members' : 'private';
       const botChannels = new Map<string, string>();
       const serviceChannels = new Map<string, string>();
+      const info = new Map<string, ChannelInfo>();
+      const scoped = (channel: Channel) => includedCategories !== undefined ? inCategories(channel) : publicChannels.has(channel.id);
       for (const channel of data.channels) {
-        if (!readable.has(channel.id) || !MESSAGE_TYPES.has(channel.type)) continue;
+        if (!readable.has(channel.id)) continue;
+        const category = channel.parent_id ? categories.get(channel.parent_id) : undefined;
+        info.set(channel.id, { id: channel.id, name: channel.name, type: channel.type, category,
+          categoryId: channel.parent_id ?? undefined, audience: audienceOf(channel.id), lastMessageId: channel.last_message_id });
+        if (!MESSAGE_TYPES.has(channel.type)) continue;
         botChannels.set(channel.id, channel.name);
-        if (includedCategories !== undefined || publicChannels.has(channel.id)) serviceChannels.set(channel.id, channel.name);
+        if (scoped(channel)) serviceChannels.set(channel.id, channel.name);
       }
-      const threads = includedCategories !== undefined && readable.size
+      const threads = (includedCategories !== undefined || allChannels) && readable.size
         ? await this.guildThreads(base, data.channels.filter(channel => THREAD_PARENT_TYPES.has(channel.type)), readable, signal) : new Map<string, Thread>();
+      const byId = new Map(data.channels.map(channel => [channel.id, channel]));
       for (const item of threads.values()) {
+        const parent = byId.get(item.parent_id)!;
         botChannels.set(item.id, item.name);
-        serviceChannels.set(item.id, item.name);
+        if (scoped(parent)) serviceChannels.set(item.id, item.name);
+        const parentInfo = info.get(parent.id)!;
+        info.set(item.id, { id: item.id, name: item.name, type: item.type, parentId: parent.id, parentName: parent.name,
+          category: parentInfo.category, categoryId: parentInfo.categoryId, audience: item.type === 12 ? 'private' : parentInfo.audience,
+          lastMessageId: item.last_message_id });
       }
-      return this.snapshot = { ...data, botChannels, serviceChannels, threads, until: this.clock() + PERMISSION_TTL };
+      return this.snapshot = { ...data, botChannels, serviceChannels, threads, info, categories, until: this.clock() + PERMISSION_TTL };
     })().finally(() => { this.loading = undefined; });
   }
 
@@ -164,26 +213,42 @@ export class DiscordRest {
       if (readable.has(item.parent_id) && !this.scope.excluded.has(item.id)) result.set(item.id, item);
     };
     for (const item of (await this.get(`${base}/threads/active`, activeThreads, signal)).threads) add(item);
+    // Archived threads change slowly (a thread is seen as active before it is archived), so their
+    // listings are cached for ARCHIVED_THREADS_TTL; a parent not seen before is listed at once.
+    let cache = this.archivedThreads;
+    if (!cache || this.clock() >= cache.until) cache = { until: this.clock() + ARCHIVED_THREADS_TTL, parents: new Set(), items: new Map() };
+    const collect = (item: Thread) => { cache.items.set(item.id, item); };
     for (const parent of parents) {
       const access = readable.get(parent.id);
-      if (access === undefined) continue;
-      await this.archived(parent.id, 'threads/archived/public', add, signal);
+      if (access === undefined || cache.parents.has(parent.id)) continue;
+      await this.archived(parent.id, 'threads/archived/public', collect, signal);
       if (parent.type === 0) {
         const archive = (access & MANAGE_THREADS) !== 0n ? 'threads/archived/private' : 'users/@me/threads/archived/private';
-        await this.archived(parent.id, archive, add, signal);
+        await this.archived(parent.id, archive, collect, signal);
       }
+      cache.parents.add(parent.id);
     }
+    this.archivedThreads = cache;
+    for (const item of cache.items.values()) if (!result.has(item.id)) add(item);
     return result;
   }
 
   private async archived(parent: string, archive: string, add: (item: Thread) => void, signal?: AbortSignal) {
+    const since = this.scope.since;
     let before: string | undefined;
     for (;;) {
       const params = new URLSearchParams({ limit: '100' });
       if (before !== undefined) params.set('before', before);
       const page = await this.get(`/channels/${parent}/${archive}?${params}`, archivedThreads, signal);
-      for (const item of page.threads) if (item.parent_id === parent) add(item);
-      if (!page.has_more) return;
+      let older = false;
+      for (const item of page.threads) {
+        if (item.parent_id !== parent) continue;
+        // A thread archived before the archive's start date holds no newer messages.
+        if (since !== undefined && Date.parse(item.thread_metadata.archive_timestamp) < Date.parse(since)) { older = true; continue; }
+        add(item);
+      }
+      // Public and moderator listings run newest archive first, so the rest are older still.
+      if (!page.has_more || (older && !archive.startsWith('users/'))) return;
       const last = page.threads.at(-1);
       const next = archive.startsWith('users/') ? last?.id : last?.thread_metadata.archive_timestamp;
       if (next === undefined || next === before) throw new Error('Invalid archived Discord thread page');
@@ -195,8 +260,19 @@ export class DiscordRest {
     return (await this.guildSnapshot(signal)).botChannels;
   }
 
-  async serviceChannels(): Promise<ReadonlyMap<string, string>> {
-    return (await this.guildSnapshot()).serviceChannels;
+  /** A service's channels: everything archived for a full-access service, otherwise the category/public scope. */
+  async serviceChannels(name?: string): Promise<ReadonlyMap<string, string>> {
+    const snapshot = await this.guildSnapshot();
+    return name !== undefined && this.scope.fullServices?.has(name) ? snapshot.botChannels : snapshot.serviceChannels;
+  }
+
+  /** Names, parents, categories, audiences and newest message IDs of every archived channel and thread. */
+  async channelInfo(signal?: AbortSignal): Promise<ReadonlyMap<string, ChannelInfo>> {
+    return (await this.guildSnapshot(signal)).info;
+  }
+
+  async categoryNames(): Promise<ReadonlyMap<string, string>> {
+    return (await this.guildSnapshot()).categories;
   }
 
   async memberChannels(subject: string): Promise<ReadonlyMap<string, string>> {
