@@ -12,6 +12,7 @@ import type { PeopleNames } from './people-names.js';
 const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
 const kioskTools = ['cuelight__list_nodes', 'cable__channels', 'cable__channel_create', 'cable__lineup_add',
   'cable__lineup_reorder', 'cable__tune', 'cable__now_playing'];
+const kioskChannelFields = ['name', 'number', 'callsign', 'description', 'first', 'last'];
 const configSchema = z.strictObject({
   privateKey: z.string(),
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
@@ -256,8 +257,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 return true;
               });
               if (!admitted) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
-              if (!kioskTools.includes(name) || !(await source.list()).some(tool =>
-                  tool.name === name && allowed(tool, false) && tool._meta?.['mcp/kiosk'] === true)) {
+              if (!kioskTools.includes(name) ||
+                  (name === 'cable__channel_create' && Object.keys(args).some(key => !kioskChannelFields.includes(key))) ||
+                  !(await source.list()).some(tool =>
+                    tool.name === name && allowed(tool, false) && tool._meta?.['mcp/kiosk'] === true)) {
                 audit('denied');
                 return fail('Ask me on Discord for that.');
               }

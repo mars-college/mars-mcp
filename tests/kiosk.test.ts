@@ -55,8 +55,8 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   const open = () => create().forPrincipal({ token: '', clientId: 'service:chat', scopes: [], extra: { subject: 'service:chat', roles: ['organizer'] } })!;
   let mount = open();
   const list = 'cable__channels';
-  const proof = (op = list, key = voice.privateKey, subject = sub, time = now()) => {
-    const data = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', op, sub: subject, hash: hash('{}'), jti: randomUUID(),
+  const proof = (op = list, key = voice.privateKey, subject = sub, time = now(), args = {}) => {
+    const data = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', op, sub: subject, hash: hash(JSON.stringify(args)), jti: randomUUID(),
       iat: time, exp: time + 45 })).toString('base64url');
     return data + '.' + sign(null, Buffer.from(data), key).toString('base64url');
   };
@@ -81,7 +81,10 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   assert((await send()).isError);
   t.mock.timers.tick(1);
   assert(!(await send()).isError);
+  const createOp = 'cable__channel_create';
+  const unsafe = { name: 'Test', standby: true };
+  assert((await send(createOp, proof(createOp, voice.privateKey, sub, now(), unsafe), unsafe)).isError);
   assert.equal(calls.length, 19);
   assert(calls.every(row => row.role === 'kiosk' && row.sub === sub && ['channels', 'channel_create'].includes(row.op)));
-  assert.deepEqual(messages.map(m => JSON.parse(m).outcome).filter(status => status !== 'ok'), ['denied', 'denied', 'limited', 'limited']);
+  assert.deepEqual(messages.map(m => JSON.parse(m).outcome).filter(status => status !== 'ok'), ['denied', 'denied', 'limited', 'limited', 'denied']);
 });
