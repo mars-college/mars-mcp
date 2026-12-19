@@ -125,7 +125,10 @@ export function generatedPlayer(root = '/data/mars/.openclaw/media') {
     // Match Cuelight play: a fresh observation must agree on both generation and release.
     const end = Date.now() + (target.desiredGeneration ? 10_000 : 35_000);
     do {
-      const result = await delegate('get_node_status', { nodeId: target.id });
+      // The assignment is committed. A report outage cannot undo it.
+      let result;
+      try { result = await delegate('get_node_status', { nodeId: target.id }); }
+      catch { signal.throwIfAborted(); break; }
       if (!result.isError && result.content[0]?.type === 'text') {
         const report = status.safeParse(JSON.parse(result.content[0].text)).data;
         if (report) {

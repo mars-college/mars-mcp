@@ -91,12 +91,13 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const http = app.listen(0, '127.0.0.1'); await once(http, 'listening');
   t.after(() => { toolChanges?.close(); http.closeAllConnections(); http.close(); store.close(); });
   const address = http.address(); assert(address && typeof address !== 'string');
+  const endpoint = `http://127.0.0.1:${address.port}/mcp`;
   async function rpc(token: string, op?: string, args = {}, key?: KeyObject) {
     const name = `cuelight__${op}`;
     const claims = { type: 'mcp-requester-v1', sub: user, op: name, hash: hash(JSON.stringify(args)), iat: now(), exp: now() + 45, jti: randomUUID() };
     const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
     const requesterProof = key && `${encoded}.${sign(null, Buffer.from(encoded), key).toString('base64url')}`;
-    const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: 'POST', headers: {
+    const response = await fetch(endpoint, { method: 'POST', headers: {
       Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: op ? 'tools/call' : 'tools/list', params: op ? { name, arguments: { ...args, requesterProof } } : {} }) });
     return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result;

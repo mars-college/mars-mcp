@@ -82,6 +82,14 @@ for (const video of [false, true]) test(`two plays share one verified ${video ? 
   assert.deepEqual(assigned.sort(), ['left-1', 'left-2']);
   assert.equal(uploads, 1);
   assert.equal(created, 1);
+
+  const unconfirmed = await play('member', { node: 'left-2', url }, t.signal, (op, args) => {
+    if (op === 'get_node_status') return Promise.reject(new Error('connection closed'));
+    return delegate(op, args);
+  });
+  assert.equal(unconfirmed.structuredContent?.playing, false);
+  assert.equal(unconfirmed.structuredContent?.assignedGeneration, 4);
+  assert.equal(unconfirmed.structuredContent?.mediaId, mediaId);
 });
 
 test('rejects traversal, links, swapped inode, malformed or oversized media before any upload', async t => {
