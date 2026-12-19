@@ -7,6 +7,7 @@ import { hash, now, type AuthStore } from './auth-store.js';
 import { isServicePrincipal, type AuthConfig } from './auth-types.js';
 import { communityRoles, DiscordMember, fetchGuildMember } from './discord-membership.js';
 import { parseExtensionUrl, remoteExtension } from './extension-remote.js';
+import { generatedPlayer } from './generated-play.js';
 import type { PeopleNames } from './people-names.js';
 
 const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
@@ -35,6 +36,8 @@ const evalWindow = z.strictObject({ tokenSha256: z.string().regex(/^[a-f0-9]{64}
 // Passed directly by the disposable harness. Not expressible in env or JSON.
 export const isolatedLifecycle = Symbol('isolated Cable lifecycle');
 export const isolatedTune = Symbol('isolated Cable tuning');
+export const isolatedGenerated = Symbol('isolated generated media');
+type GeneratedLab = { kind: typeof isolatedGenerated; root: string; screens: readonly string[] };
 const tuneTools = ['cable__tune', 'cable__now_playing'];
 const lifecycleTools = ['cable__channel_create', 'cable__channel_retire', 'cable__channel_delete'];
 const lifecycleResult = z.object({ channelId: z.uuid(), version: z.int() });
@@ -76,7 +79,7 @@ export interface Mounts {
 // Discord subject or select an address for a first-party request.
 export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: AuthStore, people: PeopleNames,
   changed: () => void, discord: typeof fetch = fetch,
-  capability?: typeof isolatedLifecycle | typeof isolatedTune): Mounts | undefined {
+  capability?: typeof isolatedLifecycle | typeof isolatedTune | GeneratedLab): Mounts | undefined {
   if (env.MARS_MCP_MOUNTS === undefined) return;
   try {
     const settings = configSchema.parse(JSON.parse(env.MARS_MCP_MOUNTS));
@@ -115,6 +118,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     // Only a disposable, in-process lab may exercise destructive operations.
     if (fixture?.lifecycle && (capability !== isolatedLifecycle || config.databasePath !== ':memory:')) throw new Error();
     if (fixture?.tune && (capability !== isolatedTune || config.databasePath !== ':memory:')) throw new Error();
+    const lab = typeof capability === 'object' && capability.kind === isolatedGenerated ? capability : undefined;
+    if (lab && (!fixture || config.databasePath !== ':memory:' || fixture.catalog || fixture.screen ||
+        !lab.screens.length || lab.screens.length > 8)) throw new Error();
+    const playGenerated = generatedPlayer(lab?.root);
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || kioskKey?.equals(fixtureKey) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
@@ -188,7 +195,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
-      const limitedTools = window?.tune ? tuneTools : window?.lifecycle ? lifecycleTools
+      const generatedLab = window && lab;
+      const chiba = service && !window && subject === `service:${settings.bridge?.service}` && !character;
+      const limitedTools = generatedLab ? ['cuelight__play'] : window?.tune ? tuneTools : window?.lifecycle ? lifecycleTools
         : window?.catalog ? catalogFixture : character || window?.screen ? screenTools
         : window ? cableFixture : service ? chibaTools : undefined;
       const allowed = (tool: Tool, organizer: boolean) => {
@@ -204,7 +213,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service) return tools;
-          return tools.map(tool => ({ ...tool, inputSchema: {
+          return tools.map(tool => ({ ...tool,
+            ...((chiba || generatedLab) && tool.name === 'cuelight__play' && {
+              description: `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`,
+            }), inputSchema: {
             ...tool.inputSchema, properties: { ...tool.inputSchema.properties, requesterProof: {
               type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.',
             } },
@@ -216,6 +228,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
+          if (generatedLab && (!generated || !generatedLab.screens.includes(String(args.node)))) return fail('Outside the evaluation grant.');
+          if (generated && !chiba && !generatedLab) return fail('Generated playback is unavailable.');
           const direction = window?.tune && (args.direction === 'guide' ||
             window.tune.steps && (args.direction === 'up' || args.direction === 'down')) ? args.direction : undefined;
           if (window?.tune && (args.node !== window.tune.node ||
@@ -233,8 +248,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           }
           let sub: string;
           try {
-            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args,
-              !window && subject === `service:${settings.bridge?.service}` && !character) : user.data!;
+            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args, chiba) : user.data!;
             if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
           const isKiosk = sub === kiosk?.subject;
@@ -282,7 +296,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               correlation: jti, name: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : null,
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
             } : undefined;
-            const quota = window && hash(window.publicKey) + ':' + name + (direction ? ':' + direction : '');
+            const quota = window && hash(window.publicKey) + ':' + name +
+              (generatedLab ? ':' + args.node : direction ? ':' + direction : '');
             if (window?.lifecycle) {
               if (name === 'cable__channel_create') {
                 if (Object.keys(args).length !== 1 || typeof args.name !== 'string' ||
@@ -316,17 +331,29 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               store.put('eval-operation', quota, window.tune ? { correlation: jti } : receipt ?? true, window.expiresAt);
               return true;
             })) return fail('Evaluation operation already used.');
-            const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
-              sub: window ? `eval:${hash(window.publicKey)}` : sub,
-              name: window ? 'Evaluation fixture' : displayName,
-              via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: isKiosk ? 'kiosk' : organizer ? 'organizer' : 'member',
-              iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti, op, hash: hash(JSON.stringify(args)) };
-            const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
-            const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
+            const actor = window ? `eval:${hash(window.publicKey)}` : sub;
+            const delegate = (op: string, args: Record<string, unknown>, correlation: string, timeoutMs: number) => {
+              const iat = now();
+              if (window && window.expiresAt <= iat) throw new Error('Evaluation expired');
+              const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url, sub: actor,
+                name: window ? 'Evaluation fixture' : displayName,
+                via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: isKiosk ? 'kiosk' : organizer ? 'organizer' : 'member',
+                iat, exp: Math.min(iat + 45, window?.expiresAt ?? Infinity), jti: correlation, op, hash: hash(JSON.stringify(args)) };
+              const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
+              const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
+              return remoteExtension(source.url, { ...source.options, signal, timeoutMs,
+                mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+            };
+            if (generated) {
+              const catalog = await source.list();
+              return await playGenerated(actor, args, signal, (operation, body) => {
+                if (!catalog.some(t => t.name === source.prefix + operation && t._meta?.['mcp/role'] === 'member')) throw new Error('Not granted');
+                return delegate(operation, body, randomUUID(), 30_000);
+              });
+            }
             const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||
               (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
-            const result = await remoteExtension(source.url, { ...source.options, signal, timeoutMs: importing ? 250_000 : 30_000,
-              mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+            const result = await delegate(op, args, jti, importing ? 250_000 : 30_000);
             if (window?.lifecycle && quota && !result.isError && name !== 'cable__channel_delete') {
               const { channelId, version } = lifecycleResult.parse(result.structuredContent);
               if (version === (receipt ? 1 : 2) && (receipt || channelId === args.channelId)) {

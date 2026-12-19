@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
 import { hash, now, secret } from '../src/auth-store.js';
+import { createMounts, isolatedGenerated } from '../src/mounts.js';
+import { createPeopleNames } from '../src/people-names.js';
 
 const pub = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
 
@@ -23,6 +25,17 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const bearer = secret(), agent = secret(), evalToken = secret(), user = '123456789012345678';
   const screen = { url: 'https://example.org/fixture.mp4' };
   const calls: { via: string; role: string; sub: string; op: string; aud: string; jti: string }[] = [];
+  const uploadId = randomUUID(), assetId = randomUUID(), mediaId = randomUUID(), nodeId = randomUUID();
+  const bytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const generated: Record<string, unknown> = {
+    list_nodes: { items: [{ name: 'left-1', id: nodeId, desiredGeneration: 4 }] },
+    create_upload: { id: uploadId, maxChunkBytes: 750_000 }, append_upload: { uploadOffset: bytes.length },
+    complete_upload: { id: assetId, artifact: { digest: createHash('sha256').update(bytes).digest('hex') } },
+    create_media: { kind: 'file', id: mediaId }, put_node_assignment: { desiredGeneration: 5, releaseDigest: 'release' },
+    get_node_status: { observedGeneration: 5, renderingReleaseDigest: 'release', reportedAt: new Date().toISOString(),
+      currentContent: { releaseDigest: 'release', state: 'playing' } },
+  };
+  const lab = generateKeyPairSync('ed25519'), key = pub(lab.publicKey);
   const server = createServer({ key: readFileSync(`${dir}/key`), cert: readFileSync(caFile) }, async (req, res) => {
     assert(req.headers.authorization === `Bearer ${bearer}`);
     assert.equal(req.headers.host, new URL(url).host);
@@ -32,7 +45,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'control', version: '1' } };
-    if (method === 'tools/list') result = { tools: ['audit_events', 'play', 'list_nodes', 'create_media'].map(name => ({ name,
+    if (method === 'tools/list') result = { tools: ['audit_events', 'play', ...Object.keys(generated)].map(name => ({ name,
       _meta: { 'mcp/role': name === 'audit_events' ? 'organizer' : 'member' }, inputSchema: { type: 'object', properties: {} } })) };
     if (method === 'tools/call') {
       assert(!Object.hasOwn(params.arguments, 'requesterProof'));
@@ -46,7 +59,9 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
         mediaKind: 'file', mediaId: randomUUID(), url: screen.url } : {
         items: [{ name: page === 6 ? 'QA screen' : `Lobby ${page}` }], page: { nextCursor: `cursor-${page + 1}` },
       };
-      result = { content: [{ type: 'text', text: JSON.stringify(data) }] };
+      assert.equal(claims.op, params.name);
+      if (params.name === 'append_upload') assert.equal(params.arguments.data, bytes.toString('base64'));
+      result = { content: [{ type: 'text', text: JSON.stringify(claims.sub === `eval:${hash(key)}` ? generated[params.name] : data) }] };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   }).listen(0, '127.0.0.1');
@@ -125,4 +140,41 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const receipt = store.get('eval-operation', `${hash(publicKey)}:cuelight__play`);
   assert.match(JSON.stringify(receipt), /"playing":true/);
   assert.doesNotMatch(JSON.stringify(receipt), /fixture.mp4/);
+
+  const filename = `chiba-${randomUUID().replaceAll('-', '')}---${randomUUID()}.png`;
+  const file = `${dir}/tool-image-generation/${filename}`;
+  mkdirSync(`${dir}/tool-image-generation`);
+  writeFileSync(file, bytes);
+  const info = statSync(file, { bigint: true });
+  const ref = `generated:${filename}:${info.dev}:${info.ino}:${info.ctimeNs}`;
+  const args = { node: 'left-1', url: ref };
+  assert((await rpc(member, 'play', args)).isError);
+  assert((await rpc(agent, 'play', args, character.privateKey)).isError);
+  assert((await rpc(evalToken, 'play', args, fixture.privateKey)).isError);
+  const env = { MARS_MCP_MOUNTS: JSON.stringify(mount), MARS_MCP_EVAL: JSON.stringify({
+    tokenSha256: hash(evalToken), publicKey: key, memberId: user, expiresAt: now() + 300 }) };
+  let roles: string[] = [];
+  const build = (isolated: boolean) => createMounts(env, { ...config, discordBotToken: secret() }, store,
+    createPeopleNames({}), () => {}, async () => Response.json({ user: { id: user, username: 'fixture' }, roles }),
+    isolated ? { kind: isolatedGenerated, screens: ['left-1'], root: dir } : undefined)!.evaluation(`Bearer ${evalToken}`)!;
+  const isolated = build(true);
+  const run = (surface: typeof isolated, body = args) => {
+    const op = 'cuelight__play';
+    const claims = { type: 'mcp-requester-v1', sub: user, op, hash: hash(JSON.stringify(body)), iat: now(), exp: now() + 45, jti: randomUUID() };
+    const data = Buffer.from(JSON.stringify(claims)).toString('base64url');
+    const requesterProof = `${data}.${sign(null, Buffer.from(data), lab.privateKey).toString('base64url')}`;
+    return surface.call(op, { ...body, requesterProof }, t.signal);
+  };
+  assert((await run(build(false))).isError);
+  assert.match(JSON.stringify(await run(isolated)), /Membership required/);
+  roles = ['1'];
+  assert((await run(isolated, { ...args, node: 'left-2' })).isError);
+  assert((await run(isolated, { ...args, url: screen.url })).isError);
+  assert.equal(calls.length, 8);
+  assert.equal((await run(isolated)).structuredContent?.playing, true);
+  assert((await run(isolated)).isError);
+  const writes = calls.slice(8);
+  assert.deepEqual(writes.map(row => row.op), Object.keys(generated));
+  assert(writes.every(row => row.sub === `eval:${hash(key)}` && row.role === 'member' && row.via === 'eval'));
+  assert.equal(new Set(writes.map(row => row.jti)).size, writes.length);
 });
