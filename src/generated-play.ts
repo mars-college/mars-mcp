@@ -9,9 +9,11 @@ import { z } from 'zod';
 // directory from the caller is passed through to a filesystem operation.
 const reference = /^generated:(chiba-[a-f0-9]{32}---[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.(jpg|jpeg|png|webp|mp4|webm)):(\d+:\d+:\d+)$/;
 const input = z.strictObject({ node: z.string().min(1).max(200), url: z.string().max(256) });
-const node = z.object({ name: z.string(), id: z.uuid(), desiredGeneration: z.int().nonnegative() });
+// Cuelight omits generation zero on unassigned screens.
+const node = z.object({ name: z.string(), id: z.uuid(), desiredGeneration: z.int().nonnegative().default(0) });
 const nodes = z.object({ items: z.array(node), page: z.object({ nextCursor: z.string().nullish() }).optional() });
 const upload = z.object({ id: z.uuid(), maxChunkBytes: z.int().positive() });
+const appended = z.object({ uploadOffset: z.int().positive() });
 const asset = z.object({ id: z.uuid(), artifact: z.object({ digest: z.string() }) });
 const media = z.object({ id: z.uuid(), kind: z.literal('file') });
 const assignment = z.object({ desiredGeneration: z.int(), releaseDigest: z.string().min(1) });
@@ -63,8 +65,9 @@ async function publish(root: string, file: string, ext: string, stamp: string, i
         if (!n) throw new Error('Truncated generated file');
         const chunk = buffer.subarray(0, n);
         digest.update(chunk);
-        await invoke('append_upload', { uploadId: job.id, uploadOffset: offset, data: chunk.toString('base64') });
+        const ack = appended.parse(await invoke('append_upload', { uploadId: job.id, uploadOffset: offset, data: chunk.toString('base64') }));
         offset += n;
+        if (ack.uploadOffset !== offset) throw new Error('Upload offset mismatch');
       }
       await check();
       const saved = asset.parse(await invoke('complete_upload', { uploadId: job.id, idempotencyKey: randomUUID() }));

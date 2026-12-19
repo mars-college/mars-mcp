@@ -35,7 +35,9 @@ for (const video of [false, true]) test(`two plays share one verified ${video ? 
   let uploads = 0, created = 0;
   async function delegate(op: string, args: Record<string, unknown>) {
     switch (op) {
-      case 'list_nodes': return reply({ items: args.cursor ? screens.slice(1) : screens.slice(0, 1), page: { nextCursor: args.cursor ? null : 'next' } });
+      case 'list_nodes': return reply({ items: args.cursor ? screens.slice(1) : [
+        { name: 'unassigned', id: randomUUID() }, screens[0],
+      ], page: { nextCursor: args.cursor ? null : 'next' } });
       case 'create_upload':
         uploads++;
         assert.deepEqual(args.body, { name: video ? 'chiba.mp4' : 'chiba.png', length: bytes.length, mediaType: video ? 'video/mp4' : 'image/png' });
