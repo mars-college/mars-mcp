@@ -82,7 +82,7 @@ It contains `privateKey` (base64url Ed25519 PKCS#8) and `upstreams`: one entry
 per `prefix` (`cable` or `cuelight`) with `url`, `bearer` and optional `caFile`.
 Use loopback or public HTTPS. Pin the matching public key on the product server
 with the Mars issuer and exact audience URL. Members and organizers discover
-tools as `prefix__tool`. Each call checks current Discord membership; the product
+tools as `prefix__tool`. Each member call checks current Discord membership; the product
 server receives a short-lived signed assertion, never the user's access token.
 
 A service cannot act as a user by supplying a username or ID. To enable a trusted
@@ -91,6 +91,15 @@ Ed25519 `publicKey` (base64url SPKI). The host signs the verified sender ID
 and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
+
+For a shared kiosk, set `bridge.kiosk` to `{ "subject": "kiosk:lobby",
+"publicKey": "…" }` with a separate Ed25519 public key. Pin that subject on the
+products' corresponding grants. The host must authenticate the kiosk transport
+and sign only the exact admitted user run. A kiosk proof never identifies a
+Discord member. Kiosks can list screens and channels, create channels, add or
+reorder shows, tune one screen and check playback. The upstream must also set
+`_meta["mcp/kiosk"]` to `true`. Across both products a kiosk can make 20 calls
+in any 60 seconds, including reads. Calls are recorded under its subject.
 
 The interaction host can discover and call only nine Cable tools (`channels`,
 `channel_create`, `channel_update`, `channel_retire`, `channel_delete`,

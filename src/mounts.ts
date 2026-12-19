@@ -9,9 +9,13 @@ import { communityRoles, DiscordMember, fetchGuildMember } from './discord-membe
 import { parseExtensionUrl, remoteExtension } from './extension-remote.js';
 import type { PeopleNames } from './people-names.js';
 
+const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
+const kioskTools = ['cuelight__list_nodes', 'cable__channels', 'cable__channel_create', 'cable__lineup_add',
+  'cable__lineup_reorder', 'cable__tune', 'cable__now_playing'];
 const configSchema = z.strictObject({
   privateKey: z.string(),
-  bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
+  bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
+    kiosk: z.strictObject({ subject: kioskId, publicKey: z.string() }).optional() }).optional(),
   characterBridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
   upstreams: z.array(z.strictObject({ prefix: z.enum(['cable', 'cuelight']), url: z.string(),
     bearer: z.string().regex(/^[\w-]{43,128}$/), caFile: z.string().optional() })).min(1).max(2),
@@ -55,7 +59,7 @@ const playback = z.object({
   node: z.object({ name: z.literal('QA screen') }), playing: z.boolean(), mediaId: z.uuid(),
   mediaKind: z.literal('file'), assignedGeneration: z.int().positive(),
 });
-const attestation = z.strictObject({ type: z.literal('mcp-requester-v1'), sub: discordId, op: z.string(),
+const attestation = z.strictObject({ type: z.literal('mcp-requester-v1'), sub: discordId.or(kioskId), op: z.string(),
   hash: z.string(), iat: z.int(), exp: z.int(), jti: z.uuid() });
 interface MountedTools {
   matches(name: string): boolean;
@@ -87,6 +91,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           [...verifiers.values()].some(k => k.equals(verifier))) throw new Error();
       verifiers.set(subject, verifier);
     }
+    const kiosk = settings.bridge?.kiosk;
+    const kioskKey = kiosk && createPublicKey({ key: Buffer.from(kiosk.publicKey, 'base64url'), format: 'der', type: 'spki' });
+    if (kioskKey && (kioskKey.asymmetricKeyType !== 'ed25519' || kioskKey.equals(signer) ||
+        [...verifiers.values()].some(k => k.equals(kioskKey)))) throw new Error();
     if (new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
     const gateway = env.MARS_MCP_MEMBER_GATEWAY === '1';
     if (gateway ? config.discordBotToken || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(env.MARS_GATEWAY_URL ?? '') ||
@@ -108,7 +116,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     if (fixture?.tune && (capability !== isolatedTune || config.databasePath !== ':memory:')) throw new Error();
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
-        fixtureKey.equals(signer) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
+        fixtureKey.equals(signer) || kioskKey?.equals(fixtureKey) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
     const credentials = new Set(config.servicePrincipals?.flatMap(p => [p.tokenSha256, p.previous?.tokenSha256]));
     if (config.discordBotToken) credentials.add(hash(config.discordBotToken));
     if (env.MARS_GATEWAY_TOKEN) credentials.add(hash(env.MARS_GATEWAY_TOKEN));
@@ -152,11 +160,13 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       }
       return { prefix, url, options, list };
     });
-    function requester(verifier: KeyObject | undefined, proof: unknown, name: string, args: Record<string, unknown>): string {
+    function requester(verifier: KeyObject | undefined, proof: unknown, name: string, args: Record<string, unknown>, allowKiosk: boolean): string {
       if (!verifier || typeof proof !== 'string' || proof.length > 2048) throw new Error();
       const parts = proof.split('.');
-      if (parts.length !== 2 || !verify(null, Buffer.from(parts[0]!), verifier, Buffer.from(parts[1]!, 'base64url'))) throw new Error();
+      if (parts.length !== 2) throw new Error();
       const data = attestation.parse(JSON.parse(Buffer.from(parts[0]!, 'base64url').toString()));
+      const key = data.sub.startsWith('kiosk:') ? allowKiosk && data.sub === kiosk?.subject && kioskKey : verifier;
+      if (!key || !verify(null, Buffer.from(parts[0]!), key, Buffer.from(parts[1]!, 'base64url'))) throw new Error();
       const time = now();
       if (data.op !== name || data.hash !== hash(JSON.stringify(args)) || data.iat > time + 5 || data.exp <= time ||
           data.exp <= data.iat || data.exp - data.iat > 60) throw new Error();
@@ -222,21 +232,49 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           }
           let sub: string;
           try {
-            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args) : user.data!;
+            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args,
+              !window && subject === `service:${settings.bridge?.service}` && !character) : user.data!;
             if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
+          const isKiosk = sub === kiosk?.subject;
+          const jti = randomUUID();
+          const audit = (outcome: string) => {
+            if (isKiosk) console.info(JSON.stringify({ actor: sub, operation: name, correlation: jti, outcome }));
+          };
           try {
-            const member = await membership(sub);
-            if (!member || member.user?.id !== sub) return fail('Membership required.');
-            const current = communityRoles(config.roleMap, member.roles);
-            const organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
-            if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
-            if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
-            const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
+            let organizer = false;
+            let displayName: string;
+            if (isKiosk) {
+              // One rolling window for both products, including reads. Never
+              // hold the DB lock while waiting for a catalog or remote call.
+              const admitted = store.transaction(() => {
+                const time = Date.now();
+                const recent = (store.get<number[]>('kiosk-actions', sub) ?? []).filter(at => at > time - 60_000);
+                if (recent.length >= 20) return false;
+                recent.push(time);
+                store.put('kiosk-actions', sub, recent, Math.ceil(time / 1000) + 60);
+                return true;
+              });
+              if (!admitted) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
+              if (!kioskTools.includes(name) || !(await source.list()).some(tool =>
+                  tool.name === name && allowed(tool, false) && tool._meta?.['mcp/kiosk'] === true)) {
+                audit('denied');
+                return fail('Ask me on Discord for that.');
+              }
+              displayName = sub;
+            } else {
+              const member = await membership(sub);
+              if (!member || member.user?.id !== sub) return fail('Membership required.');
+              const current = communityRoles(config.roleMap, member.roles);
+              organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
+              if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
+              if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
+              const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
+              displayName = (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128);
+            }
             const op = name.slice(source.prefix.length);
             const time = now();
             if (window && window.expiresAt <= time) return fail('Evaluation expired.');
-            const jti = randomUUID();
             const receipt = window && name === 'cable__channel_create' ? {
               correlation: jti, name: typeof args.name === 'string' ? args.name.trim().slice(0, 100) : null,
               optionKeys: ['number', 'callsign', 'description', 'first', 'last'].filter(key => Object.hasOwn(args, key)),
@@ -277,8 +315,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             })) return fail('Evaluation operation already used.');
             const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url,
               sub: window ? `eval:${hash(window.publicKey)}` : sub,
-              name: window ? 'Evaluation fixture' : (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128),
-              via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: organizer ? 'organizer' : 'member',
+              name: window ? 'Evaluation fixture' : displayName,
+              via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: isKiosk ? 'kiosk' : organizer ? 'organizer' : 'member',
               iat: time, exp: Math.min(time + 45, window?.expiresAt ?? Infinity), jti, op, hash: hash(JSON.stringify(args)) };
             const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
             const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
@@ -314,8 +352,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               const duplicate = /^Channel already exists at number (\d+)$/.exec(result.content[0].text);
               if (duplicate) store.put('eval-operation', quota, { ...receipt, duplicate: Number(duplicate[1]) }, window.expiresAt);
             }
+            audit(result.isError ? 'refused' : 'ok');
             return result;
-          } catch { return fail('Could not verify membership or reach the mounted tool.'); }
+          } catch { audit('failed'); return fail('Could not verify membership or reach the mounted tool.'); }
         },
       };
     }
