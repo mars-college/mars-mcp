@@ -7,7 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { hash, now } from '../src/auth-store.js';
 import type { AuthConfig } from '../src/auth-types.js';
-import { Lights, lightsEnvironment, type Light } from '../src/lights.js';
+import { LIGHT_ARGS, Lights, lightsEnvironment, type Light } from '../src/lights.js';
 
 const config: AuthConfig = {
   issuer: 'http://localhost:4400', resource: 'http://localhost:4400/mcp', databasePath: ':memory:',
@@ -15,6 +15,7 @@ const config: AuthConfig = {
   servicePrincipals: [
     { name: 'chiba', tokenSha256: hash('chiba'), roles: ['member', 'mars-2027'] },
     { name: 'screens', tokenSha256: hash('screens'), roles: ['character-screens'] },
+    { name: 'house', tokenSha256: hash('house'), roles: ['member', 'mars-2027', 'read-only'] },
   ],
 };
 
@@ -105,4 +106,94 @@ test('lights tools list and change Chiba lights for 2027 members and Chiba, by n
   const down = await chiba.callTool({ name: 'lights_list', arguments: {} });
   assert.equal(down.isError, true);
   assert.equal(text(down), 'the lights app is unreachable');
+});
+
+test('lights_set takes the shapes a small model sends (light, name, one string) and says what is missing; read-only services only list', async t => {
+  const caps = { on: true, brightness: true, color: true };
+  const lights: Light[] = [
+    { id: 'govee:aa:aa:aa:aa:aa:01', name: 'Kitchen', kind: 'govee', state: { on: true, brightness: 100, mode: 'white' }, caps },
+    { id: 'govee:aa:aa:aa:aa:aa:02', name: 'Co-working', kind: 'govee', state: { on: true, brightness: 50, mode: 'white' }, caps },
+  ];
+  const posts: Array<[string, unknown]> = [];
+  const api = new Lights({ socketPath: '/unused', perMinute: 100, perCallerPerMinute: 100, clock: () => 0, log: () => {},
+    call: async (method, path, body) => {
+      if (method === 'GET') return { status: 200, data: { lights } };
+      posts.push([decodeURIComponent(path), body]);
+      const target = lights.find(light => path.endsWith(encodeURIComponent(light.id)))!;
+      return { status: 200, data: { state: { ...target.state, ...(body as object) } } };
+    } });
+  const connect = await running(t, api);
+  const chiba = await connect('chiba', true);
+  const house = await connect('house', true);
+  const text = (result: Awaited<ReturnType<Client['callTool']>>) => (result.content as Array<{ text: string }>)[0]!.text;
+  const tool = (await chiba.listTools()).tools.find(item => item.name === 'lights_set')!;
+  assert.match(tool.description!, /when someone asks, or on a schedule a lead set/);
+  assert.doesNotMatch(tool.description!, /not on your own/);
+  assert.match(tool.description!, /Example: \{"lights":\["Patio"\]/);
+  assert.equal(tool.inputSchema.required, undefined);
+
+  // The exact failing call from 19 Dec 07:00 UTC: {"name":"Co-working","brightness":20,"color":"#d4a017"}.
+  const named = await chiba.callTool({ name: 'lights_set', arguments: { name: 'Co-working', brightness: 20, color: '#d4a017' } });
+  assert(!named.isError, JSON.stringify(named));
+  assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:02', { brightness: 20, color: '#d4a017' }]);
+  assert(!(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Kitchen', on: false } })).isError);
+  assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:01', { on: false }]);
+  assert(!(await chiba.callTool({ name: 'lights_set', arguments: { lights: 'Kitchen', on: true } })).isError);
+  assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:01', { on: true }]);
+  // The correct shape is unchanged.
+  assert(!(await chiba.callTool({ name: 'lights_set', arguments: { lights: ['Kitchen', 'Co-working'], brightness: 30 } })).isError);
+  assert.equal(posts.length, 5);
+  const missing = await chiba.callTool({ name: 'lights_set', arguments: { on: true } });
+  assert.equal(missing.isError, true);
+  assert.match(text(missing), /^lights is missing: .*Example: \{"lights":\["Patio"\],"on":true/);
+  assert.equal(posts.length, 5);
+
+  const houseTools = (await house.listTools()).tools.map(item => item.name);
+  assert(houseTools.includes('lights_list'));
+  assert(!houseTools.includes('lights_set'));
+});
+
+test('lights_set takes the same arguments and words as home-mcp: relative changes, toggle, segments, fade, identify go to the app as given', async t => {
+  const caps = { on: true, brightness: true, color: true, temp: [2000, 9000] as [number, number], segments: 15,
+    scenes: { '101': 'Sunrise', '102': 'Sunset glow', '103': 'Fireplace' }, scene_groups: [['Natural', ['101', '102']], ['Cozy', ['103']]] as Array<[string, string[]]> };
+  const lights: Light[] = [
+    { id: 'govee:aa:aa:aa:aa:aa:01', name: 'Patio', kind: 'govee', model: 'H7039', state: { on: true, brightness: 50, mode: 'white', temp: 3000 }, caps },
+    { id: 'wiz:aa:aa:aa:aa:aa:02', name: 'Lamp', kind: 'wiz', state: { on: true, brightness: 80, mode: 'color', color: '#0000ff' }, caps: { on: true, brightness: true, color: true, speed: [10, 200] } },
+  ];
+  const posts: Array<[string, unknown]> = [];
+  const api = new Lights({ socketPath: '/unused', perMinute: 100, perCallerPerMinute: 100, clock: () => 0, log: () => {},
+    call: async (method, path, body) => {
+      if (method === 'GET') return { status: 200, data: { lights } };
+      posts.push([decodeURIComponent(path), body]);
+      if ((body as { segments?: unknown }).segments && path.includes('wiz')) return { status: 400, data: { error: "Lamp can't colour its segments separately" } };
+      return { status: 200, data: { state: { on: true, brightness: 40, mode: 'segments', segments: ['#ff0000', '#0000ff'] } } };
+    } });
+  const connect = await running(t, api);
+  const chiba = await connect('chiba', true);
+  const text = (result: Awaited<ReturnType<Client['callTool']>>) => (result.content as Array<{ text: string }>)[0]!.text;
+  const tool = (await chiba.listTools()).tools.find(item => item.name === 'lights_set')!;
+  assert.deepEqual(Object.keys(tool.inputSchema.properties!).sort(), [...LIGHT_ARGS].sort());
+
+  await chiba.callTool({ name: 'lights_set', arguments: { lights: 'pat', brightness: 'a bit dimmer', on: 'toggle' } });
+  assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:01', { on: 'toggle', brightness: 'a bit dimmer' }]);
+  await chiba.callTool({ name: 'lights_set', arguments: { light: 'Patio', temp: 'warmer', fade_min: '10' } });
+  assert.deepEqual(posts.at(-1)![1], { temp: 'warmer', fade_min: '10' });
+  await chiba.callTool({ name: 'lights_set', arguments: { light: 'Patio', brightness: '60%', temp: '2700K', on: 'yes' } });
+  assert.deepEqual(posts.at(-1)![1], { on: true, brightness: 60, temp: 2700 });
+  await chiba.callTool({ name: 'lights_set', arguments: { light: 'Patio', scene: 'fire' } });
+  assert.deepEqual(posts.at(-1)![1], { scene: '103' });
+  const sun = text(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Patio', scene: 'sun' } }));
+  assert.match(sun, /no scene "sun" \(similar: Sunrise, Sunset glow/);
+  const both = text(await chiba.callTool({ name: 'lights_set', arguments: { lights: 'all', segments: ['red', 'blue'] } }));
+  assert.match(both, /^Patio: on, 40%, segments #ff0000 #0000ff\nLamp: failed \(Lamp can't colour its segments separately\)$/);
+  await chiba.callTool({ name: 'lights_set', arguments: { light: 'Lamp', identify: true } });
+  assert.deepEqual(posts.at(-1)![1], { identify: true });
+  assert.match(text(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Lamp', color: 'red', scene: 'fire' } })), /Pick one of/);
+  assert.match(text(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Lamp', brightness: 0 } })), /1–100/);
+
+  const listed = text(await chiba.callTool({ name: 'lights_list', arguments: {} }));
+  assert.match(listed, /^Patio: .* 15 segments, 3 scenes \(kinds: Natural, Cozy\)$/m);
+  assert.match(listed, /^Lamp: .*scene speed$/m);
+  assert.match(text(await chiba.callTool({ name: 'lights_list', arguments: { light: 'patio' } })), /^Patio: .*3 scenes \(Natural: Sunrise, Sunset glow; Cozy: Fireplace\)$/);
+  assert.match(text(await chiba.callTool({ name: 'lights_list', arguments: { scenes: 'sun' } })), /with "sun": Sunrise, Sunset glow/);
 });

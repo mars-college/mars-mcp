@@ -20,6 +20,7 @@ const config: AuthConfig = {
   servicePrincipals: [
     { name: 'fixture-agent', tokenSha256: hash('fixture-agent'), roles: ['mars-2027'] },
     { name: 'fixture-cohort', tokenSha256: hash('fixture-cohort'), roles: ['mars-2027'] },
+    { name: 'fixture-house', tokenSha256: hash('fixture-house'), roles: ['member', 'mars-2027', 'read-only'] },
   ],
 };
 
@@ -108,10 +109,13 @@ test('all-channel archive syncs incrementally from a start date, labels audience
     MARS_DISCORD_SINCE: 'soon' }), /MARS_DISCORD_SINCE/);
   assert.throws(() => discordArchiveEnvironment(GUILD, { MARS_DISCORD_ARCHIVE_PATH: join(dir, 'x.sqlite'), DISCORD_BOT_TOKEN: 'fixture',
     MARS_DISCORD_TIMEZONE: 'Mars/Olympus' }), /TIMEZONE/);
+  assert.throws(() => discordArchiveEnvironment(GUILD, { MARS_DISCORD_ARCHIVE_PATH: join(dir, 'x.sqlite'), DISCORD_BOT_TOKEN: 'fixture',
+    MARS_DISCORD_FULL_ACCESS_SERVICES: '["a"]', MARS_DISCORD_NO_PRIVATE_SERVICES: '["a"]' }), /both/);
   const settings = discordArchiveEnvironment(GUILD, {
     MARS_DISCORD_ARCHIVE_PATH: join(dir, 'discord.sqlite'), DISCORD_BOT_TOKEN: 'fixture-bot-token',
     MARS_DISCORD_ALL_CHANNELS: '1', MARS_DISCORD_INCLUDED_CATEGORIES: JSON.stringify([cat27]),
     MARS_DISCORD_FULL_ACCESS_SERVICES: JSON.stringify(['fixture-agent']), MARS_DISCORD_AUDIENCE_ROLES: JSON.stringify([memberRole]),
+    MARS_DISCORD_NO_PRIVATE_SERVICES: JSON.stringify(['fixture-house']),
     MARS_DISCORD_SINCE: '2026-08-01', MARS_DISCORD_TIMEZONE: 'America/Los_Angeles',
   })!;
   const archive = new DiscordArchive({ ...settings, fetchRest, clock: () => clock });
@@ -211,6 +215,74 @@ test('all-channel archive syncs incrementally from a start date, labels audience
   const rows = (channels.structuredContent as { channels: Array<{ where: string; messages: number; people: string[]; audience: string }> }).channels;
   assert.deepEqual(rows.map(row => [row.where, row.messages]), [['#general', 3], ['#ideas › Kitchen circle', 1], ['#lounge', 1]]);
   assert.deepEqual(rows[0]!.people, ['Ana 2', 'Bo 1']);
+  // Threads and forum posts roll up into their parent for "busiest channel".
+  type Rollup = { where: string; messages_total: number; messages_in_channel: number; messages_in_threads: number; thread_count: number };
+  const rolledUp = (channels.structuredContent as { by_channel: Rollup[] }).by_channel;
+  assert.deepEqual(rolledUp.map(row => [row.where, row.messages_total, row.messages_in_channel, row.messages_in_threads, row.thread_count]),
+    [['#general', 3, 3, 0, 0], ['#ideas', 1, 0, 1, 1], ['#lounge', 1, 1, 0, 0]]);
+  // No field a reader could take for a message count other than the messages_* ones.
+  assert(rolledUp.every(row => !('threads' in row) && !('messages' in row)));
+  assert.match((channels.content as Array<{ text: string }>)[0]!.text,
+    /counted in their parent: #general 3 messages, #ideas 1 message \(0 in the channel, 1 in 1 thread\), #lounge 1 message/);
   const everything = await chiba.callTool({ name: 'discord_channels', arguments: { active_only: false } });
   assert.match((everything.content as Array<{ text: string }>)[0]!.text, /#admin \[511\] text, private, in 2027: 1 msgs/);
+  // A read-only service in MARS_DISCORD_NO_PRIVATE_SERVICES keeps the 2027 scope minus private channels.
+  const house = await connect('fixture-house', true);
+  assert.deepEqual((await read(house, { period: 'today' })).messages.map(item => item.content),
+    ['early today', 'forum post today', 'late today', 'brand new']);
+  assert.deepEqual((await read(house, { period: 'today', channels: ['admin'] })).unknown_channels, ['admin']);
+  const houseChannels = await house.callTool({ name: 'discord_channels', arguments: { active_only: false } });
+  assert.doesNotMatch(JSON.stringify(houseChannels), /admin/);
+  assert.equal((await house.callTool({ name: 'discord_search', arguments: { query: 'secret' } })).structuredContent?.messages
+    && ((await house.callTool({ name: 'discord_search', arguments: { query: 'secret' } })).structuredContent as { messages: unknown[] }).messages.length, 0);
+
+  // Tolerant arguments: the periods and shapes the local model actually sends (gateway logs, 18–19 Dec).
+  const contents = async (args: Record<string, unknown>) => (await read(member, args)).messages.map(item => item.content);
+  const lastMonthGeneral = ['yesterday noon', 'early today', 'late today', 'brand new'];
+  assert.deepEqual(await contents({ period: 'last_30d', channel: 'general' }), lastMonthGeneral);
+  assert.deepEqual(await contents({ period: 'last 30 days', channels: 'general' }), lastMonthGeneral);
+  assert.deepEqual(await contents({ period: '30d', channels: ['#General'] }), lastMonthGeneral);
+  assert.match((await read(member, { period: 'last_30d', channel: 'general' })).text, /last 30 d\): 4 match/);
+  assert.deepEqual(await contents({ period: '24h' }), await contents({ period: 'last_24h' }));
+  assert.deepEqual(await contents({ period: 'Last 24 hours' }), await contents({ period: 'last_24h' }));
+  assert.deepEqual(await contents({ period: 'this week' }), await contents({ period: 'this_week' }));
+  assert.deepEqual(await contents({ period: 'week' }), await contents({ period: 'this_week' }));
+  assert.deepEqual(await contents({ period: 'last_week' }), await contents({ period: 'last_7d' }));
+  assert.deepEqual(await contents({ period: '7d' }), await contents({ period: 'last_7d' }));
+  assert.deepEqual(await contents({ period: 'all' }), await contents({ period: 'season' }));
+  assert.deepEqual(await contents({ period: '2026-12-15' }), ['yesterday noon']);
+  assert.deepEqual(await contents({ period: '2026-12-10..2026-12-10' }), ['older thread talk']);
+  assert.deepEqual(await contents({ period: '2026-12-09 to 2026-12-10' }), ['older thread talk']);
+  assert.deepEqual(await contents({ since: '2026-12-10', until: '2026-12-10' }), ['older thread talk']);
+  assert.deepEqual(await contents({ since: '2026-12-10T00:00', until: '2026-12-11T00:00' }), ['older thread talk']);
+  assert.deepEqual(await contents({ period: 'today', author: 'ana' }), ['forum post today', 'late today', 'brand new']);
+  assert.deepEqual(await contents({ period: 'today', authors: 'ana' }), ['forum post today', 'late today', 'brand new']);
+  const unknown = await member.callTool({ name: 'discord_messages', arguments: { period: 'fortnight-ish' } });
+  assert.equal(unknown.isError, true);
+  const unknownText = (unknown.content as Array<{ text: string }>)[0]!.text;
+  assert.match(unknownText, /^Unknown period "fortnight-ish"\. Use today, yesterday, last_24h, last_7d, this_week or season/);
+  assert.match(unknownText, /Example: \{"period":"last_7d"/);
+  const badSince = await member.callTool({ name: 'discord_messages', arguments: { since: 'Dec 10th' } });
+  assert.match((badSince.content as Array<{ text: string }>)[0]!.text, /since "Dec 10th" is not a time/);
+  assert(!(await member.callTool({ name: 'discord_channels', arguments: { period: '7d' } })).isError);
+  const channelsBad = await member.callTool({ name: 'discord_channels', arguments: { period: 'eons' } });
+  assert.match((channelsBad.content as Array<{ text: string }>)[0]!.text, /Unknown period "eons"/);
+
+  // discord_recent: one ID as a string; since/before default to the last 24 hours.
+  const recent = await member.callTool({ name: 'discord_recent', arguments: { channels: general } });
+  assert(!recent.isError, JSON.stringify(recent));
+  assert.deepEqual((recent.structuredContent as { messages: Item[] }).messages.map(item => item.content), ['brand new', 'late today', 'early today']);
+  const recentOld = await member.callTool({ name: 'discord_recent', arguments: { channels: [lounge], since: '2026-12-01', before: '2026-12-11' } });
+  assert.deepEqual((recentOld.structuredContent as { messages: Item[] }).messages.map(item => item.content), []);
+  const recentStrict = await member.callTool({ name: 'discord_recent', arguments: { channels: [general],
+    since: '2026-12-15T00:00:00Z', before: '2026-12-16T10:00:00Z' } });
+  assert.deepEqual((recentStrict.structuredContent as { messages: Item[] }).messages.map(item => item.content), ['early today', 'yesterday noon']);
+  const reversed = await member.callTool({ name: 'discord_recent', arguments: { channels: [general], since: '2026-12-16T00:00:00Z', before: '2026-12-15T00:00:00Z' } });
+  assert.match(JSON.stringify(reversed.content), /increasing time range/);
+
+  // discord_search: channel names ignore case and "#", since takes dates and periods.
+  const found = await member.callTool({ name: 'discord_search', arguments: { query: 'today', channel: '#General', since: 'last_7d' } });
+  assert.deepEqual((found.structuredContent as { messages: Item[] }).messages.map(item => item.content).sort(), ['early today', 'late today']);
+  const foundDate = await member.callTool({ name: 'discord_search', arguments: { query: 'today', channel: 'general', since: '2026-12-16' } });
+  assert.equal((foundDate.structuredContent as { messages: Item[] }).messages.length, 2);
 });

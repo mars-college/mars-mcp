@@ -29,8 +29,8 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const hostToken = secret(), temporary = secret(), memberId = '123456789012345678';
   const products = {
     cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder',
-      'tune','now_playing','skins','channel_audit'],
-    cuelight: ['list_nodes','play','list_releases','list_assets','screenshot'],
+      'tune','now_playing','lineup_remove','block_create','skins','channel_audit'],
+    cuelight: ['list_nodes','play','put_node_assignment','get_node_status','list_releases','list_assets','screenshot'],
   };
   let offline = false;
   const calls: string[] = [];
@@ -134,9 +134,11 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     const { tools } = await client.listTools();
     return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
   }
-  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play'].sort();
+  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play',
+    'cuelight__put_node_assignment', 'cuelight__get_node_status'].sort();
   const common = [...active, 'cable__skins', 'cuelight__list_releases', 'cuelight__list_assets'].sort();
-  assert.deepEqual(await catalog(chiba), active);
+  // Chiba has full member-level command (19 Dec) but never releases, assets or organizer tools.
+  assert.deepEqual(await catalog(chiba), [...active, 'cable__skins'].sort());
   assert.deepEqual(await catalog(member), common);
   assert.deepEqual(await catalog(organizer), [...common, 'cable__channel_audit','cuelight__screenshot'].sort());
   assert.deepEqual(await catalog(evaluation), ['cable__channels','cuelight__list_nodes']);
@@ -146,7 +148,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     const signature = sign(null, Buffer.from(encoded), (client === chiba ? host : fixture).privateKey);
     return client.callTool({ name, arguments: { ...args, requesterProof: encoded + '.' + signature.toString('base64url') } });
   }
-  for (const name of ['cable__skins','cuelight__list_assets','cuelight__screenshot']) assert((await signed(chiba, name)).isError);
+  for (const name of ['cuelight__list_releases','cuelight__list_assets','cuelight__screenshot','cable__channel_audit']) assert((await signed(chiba, name)).isError);
   assert((await member.callTool({ name: 'cuelight__screenshot' })).isError);
   assert((await organizer.callTool({ name: 'cable__unclassified' })).isError);
   for (const name of ['cuelight_nodes','cuelight_play']) {

@@ -19,8 +19,12 @@ const configSchema = z.strictObject({
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
     kiosk: z.strictObject({ subject: kioskId, publicKey: z.string() }).optional() }).optional(),
   characterBridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
-  upstreams: z.array(z.strictObject({ prefix: z.enum(['cable', 'cuelight']), url: z.string(),
-    bearer: z.string().regex(/^[\w-]{43,128}$/), caFile: z.string().optional() })).min(1).max(2),
+  // Read-mostly service agents (gene's house agent "saturn-agent"). They act as one fixed Discord member
+  // (whose membership is re-checked on every call), never as an organizer, with the readerTools ceiling.
+  readers: z.array(z.strictObject({ service: z.string().min(1), actsAs: z.string().regex(/^\d{17,20}$/),
+    screens: z.boolean().optional() })).max(4).optional(),
+  upstreams: z.array(z.strictObject({ prefix: z.enum(['cable', 'cuelight', 'home']), url: z.string(),
+    bearer: z.string().regex(/^[\w-]{43,128}$/), caFile: z.string().optional() })).min(1).max(3),
 });
 const discordId = z.string().regex(/^\d{17,20}$/);
 // A short-lived fixture can test the actual mount but can never speak as a
@@ -46,8 +50,32 @@ const cableFixture = ['cable__channels', 'cable__channel_create'];
 const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 // Chiba's prompt and dispatcher share the same ceiling, independent of new
 // product releases. Other clients discover the full role/grant intersection.
+// The home layer (gene's home-mcp for the Chiba building, prefix "home"): HOME-LAYER.md.
+const homeSelf = 'agent:chiba';   // the delegation subject when Chiba acts for itself (home-mcp accepts it)
+export const homeTools = ['lights_list', 'lights_set', 'light_schedule', 'light_schedule_add', 'light_schedule_remove',
+  'weather', 'home_now', 'events', 'days', 'digest', 'search', 'timeline', 'recall', 'similar', 'power', 'air',
+  'power_watch', 'power_alert_rule', 'campus', 'campus_view', 'campus_edit'].map(name => `home__${name}`);
+// A mounted call gets 30 s; home-mcp's campus pictures and what-if edits get 75 s (a CPU render, which home-mcp
+// waits for up to 50 s before it hands back a job id to ask again with).
+const slowHomeTools = new Set(['home__campus_view', 'home__campus_edit']);
+export const callTimeoutMs = (name: string) => slowHomeTools.has(name) ? 75_000 : 30_000;
 const chibaTools = [...screenTools, ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
-  'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete'];
+  'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete', ...homeTools,
+  // Full member-level command of Cable and Cuelight (19 Dec audit, docs/devices/screens.md in gene's repo).
+  // Organizer-only tools stay out through allowed(); uploads, byte reads, software, releases and audit are left out.
+  ...['channel_get', 'channel_standby', 'lineup_get', 'lineup_remove', 'presentation', 'skins', 'deployment_get',
+    'screen_get', 'screen_update', 'media', 'media_get', 'playlists', 'playlist_get', 'blocks', 'block_get',
+    'block_create', 'block_update', 'block_delete', 'programs', 'program_get', 'program_create', 'program_update',
+    'program_delete'].map(name => `cable__${name}`),
+  ...['get_node', 'get_node_status', 'get_node_capabilities', 'get_node_assignment', 'put_node_assignment',
+    'list_assignments', 'get_node_placements', 'create_node_placement', 'delete_node_placement',
+    'update_screen_preferences', 'list_media', 'get_media', 'import_media', 'update_media', 'list_playlists',
+    'get_playlist', 'create_playlist', 'update_playlist', 'list_compositions', 'get_composition',
+    'create_composition', 'update_composition', 'delete_composition', 'list_profiles', 'get_profile']
+    .map(name => `cuelight__${name}`)];
+// A reader sees the screens and the catalog; with screens: true it may also play and tune. Never home__*.
+const readerTools = ['cuelight__list_nodes', 'cable__channels', 'cable__now_playing'];
+const readerScreenTools = [...readerTools, 'cuelight__play', 'cable__tune'];
 const guide = z.object({
   channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })),
   nextOffset: z.int().positive().nullish(),
@@ -73,6 +101,8 @@ interface MountedTools {
 export interface Mounts {
   forPrincipal(auth: AuthInfo): MountedTools | undefined;
   evaluation(header: string | undefined): MountedTools | undefined;
+  /** The Discord member in the bridge's signed requester proof for this exact first-party call (e.g. calendar writes). Throws if invalid. */
+  verifyRequester(auth: AuthInfo, op: string, args: Record<string, unknown>, proof: string): string;
 }
 
 // A community submission can never supply this configuration, receive a real
@@ -100,6 +130,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     if (kioskKey && (kioskKey.asymmetricKeyType !== 'ed25519' || kioskKey.equals(signer) ||
         [...verifiers.values()].some(k => k.equals(kioskKey)))) throw new Error();
     if (new Set(settings.upstreams.map(u => u.prefix)).size !== settings.upstreams.length) throw new Error();
+    const readers = settings.readers ?? [];
+    const bridgeNames = [settings.bridge?.service, settings.characterBridge?.service];
+    if (new Set(readers.map(r => r.service)).size !== readers.length || readers.some(r => bridgeNames.includes(r.service))) throw new Error();
     const gateway = env.MARS_MCP_MEMBER_GATEWAY === '1';
     if (gateway ? config.discordBotToken || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(env.MARS_GATEWAY_URL ?? '') ||
         !env.MARS_GATEWAY_TOKEN || !/^\d+$/.test(config.discordGuildId) : !config.discordBotToken) throw new Error();
@@ -189,9 +222,11 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const service = isServicePrincipal(auth);
       const character = service && settings.characterBridge && subject === `service:${settings.characterBridge.service}`;
       const verifier = service && subject === auth.clientId ? verifiers.get(auth.clientId) : undefined;
+      const reader = service && !window && subject === auth.clientId
+        ? readers.find(entry => subject === `service:${entry.service}`) : undefined;
       if (!Array.isArray(roles) || !(roles.includes('mars-2027') || roles.includes('organizer') ||
           character && roles.includes('character-screens'))) return;
-      if (service && !window && !verifier) return;
+      if (service && !window && !verifier && !reader) return;
       const user = discordId.safeParse(ownerId ?? subject);
       if (!service && !user.success) return;
       const find = (name: string) => sources.find(source => name.startsWith(source.prefix));
@@ -199,7 +234,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const chiba = service && !window && subject === `service:${settings.bridge?.service}` && !character;
       const limitedTools = generatedLab ? ['cuelight__play'] : window?.tune ? tuneTools : window?.lifecycle ? lifecycleTools
         : window?.catalog ? catalogFixture : character || window?.screen ? screenTools
-        : window ? cableFixture : service ? chibaTools : undefined;
+        : window ? cableFixture : reader ? (reader.screens ? readerScreenTools : readerTools) : service ? chibaTools : undefined;
       const allowed = (tool: Tool, organizer: boolean) => {
         const role = tool._meta?.['mcp/role'];
         return (!limitedTools || limitedTools.includes(tool.name)) &&
@@ -212,7 +247,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             .filter(tool => allowed(tool, roles.includes('organizer')));
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
-          if (!service) return tools;
+          if (!service || reader) return tools;
           return tools.map(tool => ({ ...tool,
             ...((chiba || generatedLab) && tool.name === 'cuelight__play' && {
               description: `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`,
@@ -226,7 +261,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
           const source = find(name);
           if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
-          if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
+          if ((!service || reader) && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
           const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
           if (generatedLab && (!generated || !generatedLab.screens.includes(String(args.node)))) return fail('Outside the evaluation grant.');
@@ -246,11 +281,16 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               (args.node !== 'QA screen' || args.url !== window.screen.url || Object.keys(args).length !== 2)) {
             return fail('Only the requested video on the QA screen is allowed.');
           }
+          // Chiba acting for itself on its own building's home layer: a scheduled job, the voice kiosk, or any turn
+          // with no Discord sender. gene's rule: Chiba may use these like a member (never an organizer).
+          const home = source.prefix === 'home__';
+          let self = !!chiba && home && requesterProof === undefined;
           let sub: string;
           try {
-            sub = service ? requester(window ? fixtureKey : verifier, requesterProof, name, args, chiba) : user.data!;
+            sub = self ? homeSelf : reader ? reader.actsAs : service ? requester(window ? fixtureKey : verifier, requesterProof, name, args, chiba) : user.data!;
             if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
+          if (home && sub === kiosk?.subject) { self = true; sub = homeSelf; }
           const isKiosk = sub === kiosk?.subject;
           const jti = randomUUID();
           const audit = (outcome: string) => {
@@ -279,11 +319,14 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 return fail('Ask me on Discord for that.');
               }
               displayName = sub;
+            } else if (self) {
+              if (!(await source.list()).some(tool => tool.name === name && allowed(tool, false))) return fail('Tool unavailable.');
+              displayName = 'Chiba';
             } else {
               const member = await membership(sub);
               if (!member || member.user?.id !== sub) return fail('Membership required.');
               const current = communityRoles(config.roleMap, member.roles);
-              organizer = !window && current.includes('organizer') && (service || roles.includes('organizer'));
+              organizer = !window && !reader && current.includes('organizer') && (service || roles.includes('organizer'));
               if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
               if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
               const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
@@ -353,7 +396,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             }
             const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||
               (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
-            const result = await delegate(op, args, jti, importing ? 250_000 : 30_000);
+            const result = await delegate(op, args, jti, importing ? 250_000 : callTimeoutMs(name));
             if (window?.lifecycle && quota && !result.isError && name !== 'cable__channel_delete') {
               const { channelId, version } = lifecycleResult.parse(result.structuredContent);
               if (version === (receipt ? 1 : 2) && (receipt || channelId === args.channelId)) {
@@ -388,7 +431,15 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         },
       };
     }
-    return { forPrincipal: auth => tools(auth), evaluation(header) {
+    return { forPrincipal: auth => tools(auth), verifyRequester(auth, op, args, proof) {
+      const subject = auth.extra?.subject;
+      const verifier = isServicePrincipal(auth) && subject === auth.clientId && settings.bridge && subject === `service:${settings.bridge.service}`
+        ? verifiers.get(subject) : undefined;
+      if (!verifier || !/^[a-z][a-z0-9_]{0,63}$/.test(op)) throw new Error('A verified Discord requester is required.');
+      const sub = requester(verifier, proof, op, args, false);
+      if (!discordId.safeParse(sub).success) throw new Error('A verified Discord requester is required.');
+      return sub;
+    }, evaluation(header) {
       if (!fixture || fixture.expiresAt <= now() || !header?.startsWith('Bearer ') || hash(header.slice(7)) !== fixture.tokenSha256) return;
       return tools({ token: '', clientId: 'service:eval', scopes: [], extra: { subject: 'service:eval', roles: ['mars-2027'] } }, fixture);
     } };

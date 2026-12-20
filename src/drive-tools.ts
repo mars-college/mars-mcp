@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { hash, type AuthStore } from './auth-store.js';
-import { isServicePrincipal } from './auth-types.js';
+import { isReadOnly, isServicePrincipal } from './auth-types.js';
 import type { WriteActor } from './drive-audit.js';
 import { DiscordId } from './discord-rest.js';
 import { driveFolder, DriveId, MAX_DRIVE_TEXT_BYTES, PublishError, type FolderFile } from './drive-folder.js';
@@ -143,15 +143,19 @@ export function registerDriveTools(server: McpServer, auth: AuthInfo, tools: Dri
   const chiba = subject === 'service:openclaw';
   const organizer = !isServicePrincipal(auth) && Array.isArray(roles) && roles.includes('organizer') &&
     (DiscordId.safeParse(subject).success || (subject.startsWith('agent:') && DiscordId.safeParse(ownerId).success));
-  if (!chiba && !organizer) return;
+  // A read-only service holding "drive-reader" (saturn-agent) may list and read, never write.
+  const reader = isReadOnly(auth) && Array.isArray(roles) && roles.includes('drive-reader');
+  if (!chiba && !organizer && !reader) return;
   server.registerTool('drive_list', {
     description: 'List the files in the Published Drive folder. Use the exact titles shown with drive_read and drive_write.',
     inputSchema: z.object({}).strict(),
   }, () => toolResult(tools.list, JSON.stringify));
   server.registerTool('drive_read', {
-    description: 'Read a file by its exact title in Published. Docs return Markdown; Sheets return the first tab as CSV.',
+    description: 'Read a file by its exact title in Published. Docs return Markdown; Sheets return the first tab as CSV. '
+      + 'Example: {"name":"Kitchen rota"}',
     inputSchema: z.object({ name: nameSchema }).strict(),
   }, ({ name }) => toolResult(() => tools.read(name), result => result.text));
+  if (reader && !chiba && !organizer) return;
   server.registerTool('drive_write', {
     description: 'Create or replace a Doc or Sheet by its exact title in Published. Replacing keeps its link; anyone with the link can view it. Use Markdown for Docs and CSV for Sheets. For new files, .csv defaults to Sheet; otherwise the default is Doc.',
     inputSchema: writeSchema,
