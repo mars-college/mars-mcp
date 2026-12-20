@@ -132,6 +132,21 @@ principal and key. Give it only the `character-screens` service role. It can
 request only `cuelight__list_nodes` and `cuelight__play` on a verified
 member's behalf. Do not share keys with the interaction host or the mount.
 
+### Private playlist editor links
+
+To enable `cable__editor_link {channelId}` for the trusted Discord bridge,
+set `editor` in `MARS_MCP_MOUNTS` to an object with `origin` (the exact editor
+origin without a trailing slash) and `botId` (the Discord bot user ID as a
+string). Both mounts must grant their editor operations. The membership
+gateway alone is not sufficient: `DISCORD_BOT_TOKEN` must belong to that bot.
+
+The bridge signs the channel UUID for the current Discord sender. Mars checks
+membership, opens a private DM, prepares the channel playlist and requests a
+12-hour library sign-in for the first playlist. Control limits each member to
+five sign-ins per hour. The tool reports delivery only. If DMs are disabled,
+enable them and ask again. Neither underlying operation is available directly
+through Mars, including to organizers.
+
 ### Screen and character tools
 
 For `cuelight`, configure the control TLS URL ending in `/mcp`, its `caFile`

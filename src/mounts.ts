@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { hash, now, type AuthStore } from './auth-store.js';
 import { isServicePrincipal, type AuthConfig } from './auth-types.js';
 import { communityRoles, DiscordMember, fetchGuildMember } from './discord-membership.js';
+import { deliverEditorLink, editorSettings, editorTool, mintTool, prepareTool } from './editor-link.js';
 import { parseExtensionUrl, remoteExtension } from './extension-remote.js';
 import { generatedPlayer } from './generated-play.js';
 import type { PeopleNames } from './people-names.js';
@@ -19,6 +20,7 @@ const configSchema = z.strictObject({
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
     kiosk: z.strictObject({ subject: kioskId, publicKey: z.string() }).optional() }).optional(),
   characterBridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
+  editor: editorSettings.optional(),
   // Read-mostly service agents (gene's house agent "saturn-agent"). They act as one fixed Discord member
   // (whose membership is re-checked on every call), never as an organizer, with the readerTools ceiling.
   readers: z.array(z.strictObject({ service: z.string().min(1), actsAs: z.string().regex(/^\d{17,20}$/),
@@ -134,6 +136,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     const bridgeNames = [settings.bridge?.service, settings.characterBridge?.service];
     if (new Set(readers.map(r => r.service)).size !== readers.length || readers.some(r => bridgeNames.includes(r.service))) throw new Error();
     const gateway = env.MARS_MCP_MEMBER_GATEWAY === '1';
+    if (settings.editor && (gateway || !settings.bridge || !settings.upstreams.some(u => u.prefix === 'cable') ||
+        !settings.upstreams.some(u => u.prefix === 'cuelight'))) throw new Error();
     if (gateway ? config.discordBotToken || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(env.MARS_GATEWAY_URL ?? '') ||
         !env.MARS_GATEWAY_TOKEN || !/^\d+$/.test(config.discordGuildId) : !config.discordBotToken) throw new Error();
     async function membership(sub: string) {
@@ -201,6 +205,16 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       }
       return { prefix, url, options, list };
     });
+    const editor = settings.editor && {
+      settings: settings.editor, token: config.discordBotToken!,
+      control: sources.find(source => source.prefix === 'cuelight__')!,
+    };
+    async function mountedCatalog() {
+      const pages = await Promise.all(sources.map(source => source.list()));
+      const editorGranted = editor && pages.some(page => page.some(t => t.name === prepareTool)) &&
+        pages.some(page => page.some(t => t.name === mintTool));
+      return { pages, editorGranted };
+    }
     function requester(verifier: KeyObject | undefined, proof: unknown, name: string, args: Record<string, unknown>, allowKiosk: boolean): string {
       if (!verifier || typeof proof !== 'string' || proof.length > 2048) throw new Error();
       const parts = proof.split('.');
@@ -237,14 +251,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         : window ? cableFixture : reader ? (reader.screens ? readerScreenTools : readerTools) : service ? chibaTools : undefined;
       const allowed = (tool: Tool, organizer: boolean) => {
         const role = tool._meta?.['mcp/role'];
+        // Never publish or pass through a credential-producing operation, even
+        // if a product marks it as member-accessible or uses our local alias.
+        if (tool.name === prepareTool || tool.name === mintTool || tool.name === editorTool.name) return false;
         return (!limitedTools || limitedTools.includes(tool.name)) &&
           (role === 'member' || role === 'organizer' && organizer && !service);
       };
       return {
         matches: name => !!find(name) && /^[a-z]+__[a-z][a-z0-9_]{0,44}$/.test(name),
         async list() {
-          const tools = (await Promise.all(sources.map(source => source.list()))).flat()
-            .filter(tool => allowed(tool, roles.includes('organizer')));
+          const { pages, editorGranted } = await mountedCatalog();
+          const tools = pages.flat().filter(tool => allowed(tool, roles.includes('organizer')));
+          if (chiba && editorGranted) tools.push(editorTool);
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service || reader) return tools;
@@ -260,7 +278,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         async call(name, input, signal) {
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
           const source = find(name);
-          if (!source || limitedTools && !limitedTools.includes(name)) return fail('Tool unavailable.');
+          const delivery = name === editorTool.name;
+          if (!source || (delivery ? !chiba || !editor : limitedTools && !limitedTools.includes(name))) return fail('Tool unavailable.');
           if ((!service || reader) && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
           const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
@@ -287,7 +306,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           let self = !!chiba && home && requesterProof === undefined;
           let sub: string;
           try {
-            sub = self ? homeSelf : reader ? reader.actsAs : service ? requester(window ? fixtureKey : verifier, requesterProof, name, args, chiba) : user.data!;
+            sub = self ? homeSelf : reader ? reader.actsAs : service ? requester(window ? fixtureKey : verifier, requesterProof, name, args, chiba && !delivery) : user.data!;
             if (window && (sub !== window.memberId || window.expiresAt <= now())) throw new Error();
           } catch { return fail('A verified Discord requester is required.'); }
           if (home && sub === kiosk?.subject) { self = true; sub = homeSelf; }
@@ -328,7 +347,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               const current = communityRoles(config.roleMap, member.roles);
               organizer = !window && !reader && current.includes('organizer') && (service || roles.includes('organizer'));
               if (!organizer && !current.includes('mars-2027')) return fail('Membership required.');
-              if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
+              if (delivery) {
+                if (!(await mountedCatalog()).editorGranted) return fail('Tool unavailable.');
+              } else if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
               const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
               displayName = (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128);
             }
@@ -375,28 +396,33 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               return true;
             })) return fail('Evaluation operation already used.');
             const actor = window ? `eval:${hash(window.publicKey)}` : sub;
-            const delegate = (op: string, args: Record<string, unknown>, correlation: string, timeoutMs: number) => {
+            const delegate = (target: typeof sources[number], op: string, args: Record<string, unknown>, correlation: string, timeoutMs: number) => {
               const iat = now();
               if (window && window.expiresAt <= iat) throw new Error('Evaluation expired');
-              const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: source.url, sub: actor,
+              const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: target.url, sub: actor,
                 name: window ? 'Evaluation fixture' : displayName,
                 via: window ? 'eval' : service ? subject : ownerId ? 'member-agent' : 'oauth', role: isKiosk ? 'kiosk' : organizer ? 'organizer' : 'member',
                 iat, exp: Math.min(iat + 45, window?.expiresAt ?? Infinity), jti: correlation, op, hash: hash(JSON.stringify(args)) };
               const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
               const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
-              return remoteExtension(source.url, { ...source.options, signal, timeoutMs,
-                mount: { ...source.options.mount, delegation } }, remote => remote.call(op, args));
+              return remoteExtension(target.url, { ...target.options, signal, timeoutMs,
+                mount: { ...target.options.mount, delegation } }, remote => remote.call(op, args));
             };
+            if (delivery && editor) {
+              return await deliverEditorLink(editor.settings, editor.token, discord, signal, sub, args,
+                body => delegate(source, prepareTool.slice(source.prefix.length), body, jti, 30_000),
+                body => delegate(editor.control, mintTool.slice(editor.control.prefix.length), body, randomUUID(), 30_000));
+            }
             if (generated) {
               const catalog = await source.list();
               return await playGenerated(actor, args, signal, (operation, body) => {
                 if (!catalog.some(t => t.name === source.prefix + operation && t._meta?.['mcp/role'] === 'member')) throw new Error('Not granted');
-                return delegate(operation, body, randomUUID(), 30_000);
+                return delegate(source, operation, body, randomUUID(), 30_000);
               });
             }
             const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||
               (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
-            const result = await delegate(op, args, jti, importing ? 250_000 : callTimeoutMs(name));
+            const result = await delegate(source, op, args, jti, importing ? 250_000 : callTimeoutMs(name));
             if (window?.lifecycle && quota && !result.isError && name !== 'cable__channel_delete') {
               const { channelId, version } = lifecycleResult.parse(result.structuredContent);
               if (version === (receipt ? 1 : 2) && (receipt || channelId === args.channelId)) {
