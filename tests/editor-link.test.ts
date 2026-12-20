@@ -5,8 +5,9 @@ import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type RequestListener } from 'node:http';
 import { createServer as createTLS } from 'node:https';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { test } from 'node:test';
+import { formatWithOptions } from 'node:util';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
 import { hash, now, secret } from '../src/auth-store.js';
@@ -14,10 +15,12 @@ import { DISCORD_API } from '../src/discord-membership.js';
 
 const pub = (key: KeyObject) => key.export({ type: 'spki', format: 'der' }).toString('base64url');
 const operation = 'cable__editor_link', prepare = 'prepare_editor_playlist', mint = 'create_editor_link';
-const memberId = '123456789012345678', botId = '223456789012345678', dmId = '323456789012345678';
-const issuer = 'https://mars.invalid', origin = 'https://editor.invalid';
+const memberId = '1'.repeat(18), botId = '2'.repeat(18), dmId = '3'.repeat(18);
+const issuer = 'https://issuer.invalid', origin = 'https://editor.invalid';
 
 test('editor delivery is private, single-use and bound to the verified sender across both products', async t => {
+  const loopback = Object.values(networkInterfaces()).flat().find(n => n?.internal && n.family === 'IPv4')?.address;
+  assert(loopback);
   const dir = mkdtempSync(`${tmpdir()}/editor-mount-`), caFile = `${dir}/ca.pem`;
   t.after(() => rmSync(dir, { recursive: true }));
   execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-x509',
@@ -27,8 +30,10 @@ test('editor delivery is private, single-use and bound to the verified sender ac
   const channelId = randomUUID(), playlistId = randomUUID(), tokenId = randomUUID(), credential = secret();
   const url = `${origin}/control/library/playlists/${playlistId}#token=cuelight_editor_${credential}`;
   const bridgeToken = secret(), characterToken = secret(), operatorToken = secret(), evalToken = secret(), botToken = secret();
-  const calls: string[] = [], nonces = new Set<string>(), logs: unknown[][] = [];
-  for (const method of ['log', 'info', 'debug', 'error', 'warn'] as const) t.mock.method(console, method, (...args: unknown[]) => logs.push(args));
+  const calls: string[] = [], nonces = new Set<string>(), logs: string[] = [];
+  for (const method of ['log', 'info', 'debug', 'error', 'warn', 'trace'] as const) {
+    t.mock.method(console, method, (...args: unknown[]) => { logs.push(formatWithOptions({ depth: null, maxStringLength: null }, ...args)); });
+  }
   let state = '', currentRoles = ['1'], issued = 0, link = url;
   const messages: { content: string; flags: number; allowed_mentions: object }[] = [];
   async function product(prefix: 'cable' | 'cuelight') {
@@ -67,10 +72,10 @@ test('editor delivery is private, single-use and bound to the verified sender ac
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
     };
     const server = control ? createTLS({ key: readFileSync(`${dir}/key`), cert: readFileSync(caFile) }, listener) : createServer(listener);
-    server.listen(0, '127.0.0.1'); await once(server, 'listening');
+    server.listen(0, loopback); await once(server, 'listening');
     t.after(() => { server.closeAllConnections(); server.close(); });
     const address = server.address(); assert(address && typeof address !== 'string');
-    const endpoint = `${control ? 'https://control.invalid' : 'http://127.0.0.1'}:${address.port}/mcp`;
+    const endpoint = `${control ? 'https://control.invalid' : `http://${loopback}`}:${address.port}/mcp`;
     return { prefix, url: endpoint, bearer, caFile: control ? caFile : undefined };
   }
   const upstreams = await Promise.all([product('cable'), product('cuelight')]);
@@ -100,10 +105,10 @@ test('editor delivery is private, single-use and bound to the verified sender ac
       messages.push(body);
       if (state === 'blocked') return new Response(url, { status: 403 });
       if (state === 'exception') throw new Error(`${url} ${botToken}`);
-      return Response.json({ id: '423456789012345678', channel_id: dmId, author: { id: botId, bot: true }, ...body });
+      return Response.json({ id: '4'.repeat(18), channel_id: dmId, author: { id: botId, bot: true }, ...body });
     },
   });
-  const http = app.listen(0, '127.0.0.1'); await once(http, 'listening');
+  const http = app.listen(0, loopback); await once(http, 'listening');
   t.after(() => { toolChanges?.close(); http.closeAllConnections(); http.close(); store.close(); });
   const addr = http.address(); assert(addr && typeof addr !== 'string');
   const oauth = provider.issueAccess('fixture', { subject: memberId, guildId: '1', username: 'fixture', membershipAt: now(), roles: ['organizer'] }).access_token;
@@ -112,15 +117,23 @@ test('editor delivery is private, single-use and bound to the verified sender ac
       hash: hash(JSON.stringify(args)), iat: now(), exp: now() + 45, jti: randomUUID(), ...extra })).toString('base64url');
     return { ...args, requesterProof: `${encoded}.${sign(null, Buffer.from(encoded), pair.privateKey).toString('base64url')}` };
   }
-  function redacted(text: string) {
-    for (const value of [credential, '#token=', 'cuelight_editor_', tokenId, botToken, origin]) assert(!text.includes(value), 'secret escaped');
+  // Scan the entire wire response (including metadata), not just the first
+  // content block. Never include the matching line in assertion diagnostics.
+  const outputs = { returns: 0, errors: 0, logs: 0 };
+  const markers = [url, `cuelight_editor_${credential}`, credential, '#token=', 'cuelight_editor_', tokenId, botToken, origin];
+  function scan(path: keyof typeof outputs, text: string) {
+    outputs[path]++;
+    assert(!markers.some(marker => text.includes(marker)), `private value escaped in ${path}`);
   }
   async function rpc(token: string, args?: object, name = operation) {
-    const response = await fetch(`http://127.0.0.1:${addr.port}/mcp`, { method: 'POST', headers: {
+    const response = await fetch(`http://${loopback}:${addr.port}/mcp`, { method: 'POST', headers: {
       Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: args ? 'tools/call' : 'tools/list', params: args ? { name, arguments: args } : {} }) });
-    const text = await response.text(); redacted(text);
-    return JSON.parse(text.match(/^data: (.*)$/m)![1]!).result;
+    const text = await response.text();
+    if (!response.ok) { scan('errors', text); return { status: response.status }; }
+    const { result, error } = JSON.parse(text.match(/^data: (.*)$/m)![1]!);
+    scan(error || result.isError ? 'errors' : 'returns', text);
+    return result;
   }
   await t.test('only the primary bridge discovers the alias; neither raw operation is accessible', async () => {
     for (const token of [bridgeToken, oauth, characterToken, operatorToken, evalToken]) {
@@ -132,15 +145,26 @@ test('editor delivery is private, single-use and bound to the verified sender ac
       } else assert.deepEqual(tools, []);
       for (const name of [`cable__${prepare}`, `cuelight__${mint}`]) assert((await rpc(token, { channelId }, name)).isError);
     }
+  });
+  await t.test('reject direct operator credentials, OAuth, other services, characters and evaluations', async () => {
+    assert.equal((await rpc(secret(), signed())).status, 401);
     assert((await rpc(oauth, { channelId })).isError);
     assert((await rpc(operatorToken, signed())).isError);
     assert((await rpc(characterToken, signed(undefined, character))).isError);
     assert((await rpc(evalToken, signed(undefined, temporary))).isError);
   });
-  await t.test('no synthetic, kiosk, voice, unverified, stale or overridden identity', async () => {
-    for (const args of [{ channelId }, signed(undefined, kiosk, { sub: 'kiosk:lobby' }), signed(undefined, host, { sub: 'voice:remote' }),
-      signed(undefined, character), signed(undefined, host, { trigger: 'internal_system' }), signed(undefined, host, { exp: now() - 1 }),
-      signed(undefined, host, { op: 'cable__channels' }), { ...signed(), channelId: randomUUID() }, signed({ channelId: 'not-an-id' })]) {
+  await t.test('reject kiosk, remote voice, synthetic subject and signed channel mismatch', async () => {
+    const remote = { screen: randomUUID(), turn: secret(), run: `chatcmpl_${randomUUID()}` };
+    for (const args of [signed(undefined, kiosk, { sub: 'kiosk:lobby' }), signed(undefined, host, { sub: 'remote:phone', remote }),
+      signed(undefined, host, { sub: `eval:${hash('fixture')}` }), { ...signed(), channelId: randomUUID() }]) {
+      const result = await rpc(bridgeToken, args);
+      assert(result.isError);
+      assert.match(result.content[0].text, /verified Discord requester/);
+    }
+  });
+  await t.test('reject unverified, stale or overridden identity and a lapsed membership', async () => {
+    for (const args of [{ channelId }, signed(undefined, character), signed(undefined, host, { trigger: 'internal_system' }),
+      signed(undefined, host, { exp: now() - 1 }), signed(undefined, host, { op: 'cable__channels' }), signed({ channelId: 'not-an-id' })]) {
       assert((await rpc(bridgeToken, args)).isError);
     }
     for (const field of ['recipient_id', 'sub', 'scopes', 'url', 'ttl']) assert((await rpc(bridgeToken, signed({ channelId, [field]: botId }))).isError);
@@ -149,7 +173,7 @@ test('editor delivery is private, single-use and bound to the verified sender ac
     currentRoles = ['1'];
     assert.deepEqual(calls, []); assert.equal(messages.length, 0);
   });
-  await t.test('single-use proof produces one suppressed DM and only a receipt', async () => {
+  await t.test('live member via the trusted bridge gets one suppressed DM; concurrent proof replay is denied', async () => {
     const proof = signed();
     const results = await Promise.all([rpc(bridgeToken, proof), rpc(bridgeToken, proof)]);
     assert.equal(results.filter(r => r.isError).length, 1);
@@ -178,7 +202,7 @@ test('editor delivery is private, single-use and bound to the verified sender ac
     state = 'quota'; const count = messages.length;
     for (let i = 0; i < 5; i++) assert((await rpc(bridgeToken, signed())).structuredContent.delivered);
     const refused = await rpc(bridgeToken, signed());
-    assert(refused.isError); assert.equal(refused.structuredContent.delivered, false);
+    assert.deepEqual(refused, { isError: true, content: [{ type: 'text', text: '{"delivered":false}' }], structuredContent: { delivered: false } });
     assert.equal(issued, 6); assert.equal(messages.length - count, 5);
   });
   await t.test('a missing mint grant hides the alias and prevents even playlist preparation', async () => {
@@ -189,5 +213,9 @@ test('editor delivery is private, single-use and bound to the verified sender ac
     assert((await rpc(bridgeToken, signed())).isError);
     assert.equal(calls.length, before);
   });
-  redacted(JSON.stringify(logs, (_key, value) => value instanceof Error ? value.stack : value));
+  await t.test('zero minted URL or token hits across all tool returns, errors and captured logs', async t => {
+    for (const line of logs) scan('logs', line);
+    assert(outputs.returns > 0 && outputs.errors > 0);
+    t.diagnostic(`Scanned ${outputs.returns} returns, ${outputs.errors} errors, ${outputs.logs} log entries: 0 hits`);
+  });
 });
