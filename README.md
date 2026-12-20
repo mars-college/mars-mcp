@@ -101,11 +101,11 @@ reorder shows, tune one screen and check playback. The upstream must also set
 `_meta["mcp/kiosk"]` to `true`. Across both products a kiosk can make 20 calls
 in any 60 seconds, including reads. Calls are recorded under its subject.
 
-The interaction host can discover and call only nine Cable tools (`channels`,
+By default, the interaction host can call nine Cable tools (`channels`,
 `channel_create`, `channel_update`, `channel_retire`, `channel_delete`,
 `lineup_add`, `lineup_reorder`, `tune`, `now_playing`) and two Cuelight tools
 (`list_nodes`, `play`).
-Other MCP clients see every tool their role and the upstream grant allow.
+Other MCP clients see tools allowed by their role and the upstream grant.
 Mount only versions that mark each tool with `_meta["mcp/role"]` set to
 `member` or `organizer`. Unclassified tools are unavailable.
 `cuelight_nodes` and `cuelight_play` were removed on 2026-12-16, without aliases.
@@ -120,6 +120,21 @@ A separate `characterBridge` accepts the same fields, with its own service
 principal and key. Give it only the `character-screens` service role. It can
 request only `cuelight__list_nodes` and `cuelight__play` on a verified
 member's behalf. Do not share keys with the interaction host or the mount.
+
+### Private playlist editor links
+
+To enable `cable__editor_link {channelId}` for the trusted Discord bridge,
+set `editor` in `MARS_MCP_MOUNTS` to an object with `origin` (the exact editor
+origin without a trailing slash) and `botId` (the Discord bot user ID as a
+string). Both mounts must grant their editor operations. The membership
+gateway alone is not sufficient: `DISCORD_BOT_TOKEN` must belong to that bot.
+
+The bridge signs the channel UUID for the current Discord sender. Mars checks
+membership, opens a private DM, prepares the channel playlist and requests a
+12-hour library sign-in for the first playlist. Control limits each member to
+five sign-ins per hour. The tool reports delivery only. If DMs are disabled,
+enable them and ask again. Neither underlying operation is available directly
+through Mars, including to organizers.
 
 ### Screen and character tools
 
