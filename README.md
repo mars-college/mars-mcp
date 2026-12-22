@@ -96,15 +96,15 @@ For a shared kiosk, set `bridge.kiosk` to `{ "subject": "kiosk:lobby",
 "publicKey": "…" }` with a separate Ed25519 public key. Pin that subject on the
 products' corresponding grants. The host must authenticate the kiosk transport
 and sign only the exact admitted user run. A kiosk proof never identifies a
-Discord member. Kiosks can list screens and channels, create channels, add or
-reorder shows, tune one screen and check playback. The upstream must also set
+Discord member. Kiosks can only tune or return a permitted screen to TV
+(`cable__tune`, `cuelight__clear_override`). The upstream must also set
 `_meta["mcp/kiosk"]` to `true`. Across both products a kiosk can make 20 calls
 in any 60 seconds, including reads. Calls are recorded under its subject.
 
 By default, the interaction host can call nine Cable tools (`channels`,
 `channel_create`, `channel_update`, `channel_retire`, `channel_delete`,
-`lineup_add`, `lineup_reorder`, `tune`, `now_playing`) and two Cuelight tools
-(`list_nodes`, `play`).
+`lineup_add`, `lineup_reorder`, `tune`, `now_playing`) and four Cuelight tools
+(`list_nodes`, `play`, `clear_override`, `now_playing`).
 Other MCP clients see tools allowed by their role and the upstream grant.
 Mount only versions that mark each tool with `_meta["mcp/role"]` set to
 `member` or `organizer`. Unclassified tools are unavailable.
@@ -149,9 +149,15 @@ or a `direction` (`up`, `down`, `guide`). Check `cable__now_playing {node}`
 for the screen's reported state. A pending tune is not confirmed playback.
 
 Use `cuelight__list_nodes` to find the exact screen name (`items`, then
-`page.nextCursor`), and `cuelight__play {node,url}` for a requested video
-or page. Control imports media, assigns that one screen and waits for a
-fresh player report. `playing: false` means playback is unconfirmed. Allow
+`page.nextCursor`), then `cuelight__play` with `node` and either `mediaId`
+or a public HTTPS `url`. The screen keeps its normal assignment underneath.
+Playback lasts until cleared unless you specify `for_seconds`, `until_time`
+or `until_end: true` for media with a known duration. Each verified requester
+gets up to 20 play requests per rolling minute across screens. The controller
+may also limit bursts. `cuelight__now_playing {node}` shows the override,
+return policy and base. Use
+`cuelight__clear_override {node}` to return to TV.
+`playing: false` means playback is unconfirmed. Allow
 up to 250 seconds for imports, playback and Cable lineup URL additions.
 
 Character tools require the `mars-2027` role and an authenticated user.

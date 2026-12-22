@@ -17,6 +17,7 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const signer = pair(), chat = pair(), character = pair(), voice = pair(), sub = 'kiosk:lobby';
   const calls: { role: string; sub: string; op: string }[] = [];
+  let allowTune = false;
   const service = createServer(async (req, res) => {
     let raw = '';
     for await (const data of req) raw += data;
@@ -24,8 +25,8 @@ test('only the pinned kiosk key and service can use the reduced policy and share
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'lab', version: '1' } };
-    if (method === 'tools/list') result = { tools: ['channels', 'channel_create', 'channel_retire', 'tune'].map(name => ({
-      name, _meta: { 'mcp/role': 'member', 'mcp/kiosk': name !== 'tune' }, inputSchema: { type: 'object', properties: {} },
+    if (method === 'tools/list') result = { tools: ['channels', 'channel_create', 'channel_retire', 'tune', 'now_playing'].map(name => ({
+      name, _meta: { 'mcp/role': 'member', 'mcp/kiosk': name !== 'tune' || allowTune }, inputSchema: { type: 'object', properties: {} },
     })) };
     if (method === 'tools/call') {
       const [encoded] = String(req.headers['x-mcp-delegation']).split('.');
@@ -54,28 +55,31 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   settings.bridge.kiosk.publicKey = spki(voice.publicKey);
   const open = () => create().forPrincipal({ token: '', clientId: 'service:chat', scopes: [], extra: { subject: 'service:chat', roles: ['organizer'] } })!;
   let mount = open();
-  const list = 'cable__channels';
-  const proof = (op = list, key = voice.privateKey, subject = sub, time = now(), args = {}) => {
+  const tune = 'cable__tune';
+  const proof = (op = tune, key = voice.privateKey, subject = sub, time = now(), args = {}) => {
     const data = Buffer.from(JSON.stringify({ type: 'mcp-requester-v1', op, sub: subject, hash: hash(JSON.stringify(args)), jti: randomUUID(),
       iat: time, exp: time + 45 })).toString('base64url');
     return data + '.' + sign(null, Buffer.from(data), key).toString('base64url');
   };
-  const send = (name = list, requesterProof = proof(name), args = {}) => mount.call(name, { ...args, requesterProof }, AbortSignal.timeout(5000));
+  const send = (name = tune, requesterProof = proof(name), args = {}) => mount.call(name, { ...args, requesterProof }, AbortSignal.timeout(5000));
   const messages: string[] = [];
   t.mock.method(console, 'info', (m: string) => messages.push(m));
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  for (const bad of [proof(list, chat.privateKey), proof(list, character.privateKey), proof(list, voice.privateKey, 'kiosk:other'),
-    proof(list, voice.privateKey, '123456789012345678'), proof(list, voice.privateKey, sub, now() - 46), proof('cable__channel_create')]) {
-    assert((await send(list, bad)).isError);
+  for (const bad of [proof(tune, chat.privateKey), proof(tune, character.privateKey), proof(tune, voice.privateKey, 'kiosk:other'),
+    proof(tune, voice.privateKey, '1'.repeat(18)), proof(tune, voice.privateKey, sub, now() - 46), proof('cable__channel_create')]) {
+    assert((await send(tune, bad)).isError);
   }
+  assert((await send()).isError); // Requires upstream opt-in, even for tune.
+  allowTune = true;
+  mount = open();
   const signed = proof();
-  assert((await send(list, signed, { offset: 1 })).isError);
-  assert(!(await send(list, signed)).isError);
-  assert((await send(list, signed)).isError);
+  assert((await send(tune, signed, { channel: 1 })).isError);
+  assert(!(await send(tune, signed)).isError);
+  assert((await send(tune, signed)).isError);
   assert((await send('cable__channel_retire')).isError);
-  assert((await send('cable__tune')).isError); // product didn't opt in
-  const results = await Promise.all(Array.from({ length: 18 }, () => send('cable__channel_create')));
-  assert.equal(results.filter(r => !r.isError).length, 17);
+  assert((await send('cable__now_playing')).isError);
+  const results = await Promise.all(Array.from({ length: 17 }, () => send()));
+  assert.equal(results.filter(r => !r.isError).length, 16);
   store.close(); store = new AuthStore(config.databasePath); mount = open();
   t.mock.timers.tick(59_999);
   assert((await send()).isError);
@@ -84,7 +88,8 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   const createOp = 'cable__channel_create';
   const unsafe = { name: 'Test', standby: true };
   assert((await send(createOp, proof(createOp, voice.privateKey, sub, now(), unsafe), unsafe)).isError);
-  assert.equal(calls.length, 19);
-  assert(calls.every(row => row.role === 'kiosk' && row.sub === sub && ['channels', 'channel_create'].includes(row.op)));
-  assert.deepEqual(messages.map(m => JSON.parse(m).outcome).filter(status => status !== 'ok'), ['denied', 'denied', 'limited', 'limited', 'denied']);
+  assert.equal(calls.length, 18);
+  assert(calls.every(row => row.role === 'kiosk' && row.sub === sub && row.op === 'tune'));
+  assert.deepEqual(messages.map(m => JSON.parse(m).outcome).filter(status => status !== 'ok'),
+    ['denied', 'denied', 'denied', 'limited', 'limited', 'denied']);
 });

@@ -12,9 +12,7 @@ import { generatedPlayer } from './generated-play.js';
 import type { PeopleNames } from './people-names.js';
 
 const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
-const kioskTools = ['cuelight__list_nodes', 'cable__channels', 'cable__channel_create', 'cable__lineup_add',
-  'cable__lineup_reorder', 'cable__tune', 'cable__now_playing'];
-const kioskChannelFields = ['name', 'number', 'callsign', 'description', 'first', 'last'];
+const kioskTools = ['cable__tune', 'cuelight__clear_override'];
 const configSchema = z.strictObject({
   privateKey: z.string(),
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
@@ -48,7 +46,8 @@ const cableFixture = ['cable__channels', 'cable__channel_create'];
 const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 // Chiba's prompt and dispatcher share the same ceiling, independent of new
 // product releases. Other clients discover the full role/grant intersection.
-const chibaTools = [...screenTools, ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
+const chibaTools = [...screenTools, 'cuelight__clear_override', 'cuelight__now_playing',
+  ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
   'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete'];
 const guide = z.object({
   channels: z.array(z.object({ name: z.string(), number: z.int(), retired: z.boolean() })),
@@ -197,6 +196,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       });
       return data.sub;
     }
+    // Share the rolling limit across clients and screens for one verified
+    // requester. Never hold the store transaction during an upstream call.
+    function admit(bucket: string, subject: string) {
+      return store.transaction(() => {
+        const time = Date.now();
+        const recent = (store.get<number[]>(bucket, subject) ?? []).filter(at => at > time - 60_000);
+        if (recent.length >= 20) return false;
+        recent.push(time);
+        store.put(bucket, subject, recent, Math.ceil(time / 1000) + 60);
+        return true;
+      });
+    }
     function tools(auth: AuthInfo, window?: z.output<typeof evalWindow>): MountedTools | undefined {
       const { subject, ownerId, roles } = auth.extra ?? {};
       const service = isServicePrincipal(auth);
@@ -230,14 +241,19 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service) return tools;
-          return tools.map(tool => ({ ...tool,
-            ...((chiba || generatedLab) && tool.name === 'cuelight__play' && {
-              description: `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`,
-            }), inputSchema: {
-            ...tool.inputSchema, properties: { ...tool.inputSchema.properties, requesterProof: {
+          return tools.map(tool => {
+            const properties: Tool['inputSchema']['properties'] = { ...tool.inputSchema.properties, requesterProof: {
               type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.',
-            } },
-          } }));
+            } };
+            let description = tool.description;
+            if (tool.name === 'cuelight__play') {
+              // Interactive hosts interrupt a screen; they never change its base.
+              delete properties.override;
+              description = 'Play mediaId or a public HTTPS url on one named screen until cleared. Choose at most one return time. Only playing=true confirms playback.';
+              if (chiba || generatedLab) description += ' For the latest image or video generated here for this person within 10 minutes, set url to generated:current.';
+            }
+            return { ...tool, description, inputSchema: { ...tool.inputSchema, properties } };
+          });
         },
         async call(name, input, signal) {
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
@@ -246,6 +262,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || (delivery ? !chiba || !editor : limitedTools && !limitedTools.includes(name))) return fail('Tool unavailable.');
           if (!service && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          if (service && name === 'cuelight__play' && Object.hasOwn(args, 'override')) return fail('Use play for temporary playback only.');
           const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
           if (generatedLab && (!generated || !generatedLab.screens.includes(String(args.node)))) return fail('Outside the evaluation grant.');
           if (generated && !chiba && !generatedLab) return fail('Generated playback is unavailable.');
@@ -278,20 +295,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             let organizer = false;
             let displayName: string;
             if (isKiosk) {
-              // One rolling window for both products, including reads. Never
-              // hold the DB lock while waiting for a catalog or remote call.
-              const admitted = store.transaction(() => {
-                const time = Date.now();
-                const recent = (store.get<number[]>('kiosk-actions', sub) ?? []).filter(at => at > time - 60_000);
-                if (recent.length >= 20) return false;
-                recent.push(time);
-                store.put('kiosk-actions', sub, recent, Math.ceil(time / 1000) + 60);
-                return true;
-              });
-              if (!admitted) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
-              if (!kioskTools.includes(name) ||
-                  (name === 'cable__channel_create' && Object.keys(args).some(key => !kioskChannelFields.includes(key))) ||
-                  !(await source.list()).some(tool =>
+              if (!admit('kiosk-actions', sub)) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
+              if (!kioskTools.includes(name) || !(await source.list()).some(tool =>
                     tool.name === name && allowed(tool, false) && tool._meta?.['mcp/kiosk'] === true)) {
                 audit('denied');
                 return fail('Ask me on Discord for that.');
@@ -306,6 +311,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               if (delivery) {
                 if (!(await mountedCatalog()).editorGranted) return fail('Tool unavailable.');
               } else if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
+              if (!window && name === 'cuelight__play' && !admit('screen-plays', sub)) {
+                return fail('Too many play requests. Try again in a minute.');
+              }
               const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
               displayName = (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128);
             }
@@ -373,7 +381,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               const catalog = await source.list();
               return await playGenerated(actor, args, signal, (operation, body) => {
                 if (!catalog.some(t => t.name === source.prefix + operation && t._meta?.['mcp/role'] === 'member')) throw new Error('Not granted');
-                return delegate(source, operation, body, randomUUID(), 30_000);
+                return delegate(source, operation, body, randomUUID(), operation === 'play' ? 250_000 : 30_000);
               });
             }
             const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||

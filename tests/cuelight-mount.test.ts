@@ -28,12 +28,10 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const uploadId = randomUUID(), assetId = randomUUID(), mediaId = randomUUID(), nodeId = randomUUID();
   const bytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
   const generated: Record<string, unknown> = {
-    list_nodes: { items: [{ name: 'left-1', id: nodeId, desiredGeneration: 4 }] },
+    list_nodes: { items: [{ name: 'demo', id: nodeId, desiredGeneration: 4 }] },
     create_upload: { id: uploadId, maxChunkBytes: 750_000 }, append_upload: { uploadOffset: bytes.length },
     complete_upload: { id: assetId, artifact: { digest: createHash('sha256').update(bytes).digest('hex') } },
-    create_media: { kind: 'file', id: mediaId }, put_node_assignment: { desiredGeneration: 5, releaseDigest: 'release' },
-    get_node_status: { observedGeneration: 5, renderingReleaseDigest: 'release', reportedAt: new Date().toISOString(),
-      currentContent: { releaseDigest: 'release', state: 'playing' } },
+    create_media: { kind: 'file', id: mediaId }, play: { mediaId, playing: true },
   };
   const lab = generateKeyPairSync('ed25519'), key = pub(lab.publicKey);
   const server = createServer({ key: readFileSync(`${dir}/key`), cert: readFileSync(caFile) }, async (req, res) => {
@@ -45,7 +43,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'control', version: '1' } };
-    if (method === 'tools/list') result = { tools: ['audit_events', 'play', ...Object.keys(generated)].map(name => ({ name,
+    if (method === 'tools/list') result = { tools: ['audit_events', ...Object.keys(generated)].map(name => ({ name,
       _meta: { 'mcp/role': name === 'audit_events' ? 'organizer' : 'member' }, inputSchema: { type: 'object', properties: {} } })) };
     if (method === 'tools/call') {
       assert(!Object.hasOwn(params.arguments, 'requesterProof'));
@@ -61,7 +59,9 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
       };
       assert.equal(claims.op, params.name);
       if (params.name === 'append_upload') assert.equal(params.arguments.data, bytes.toString('base64'));
-      result = { content: [{ type: 'text', text: JSON.stringify(claims.sub === `eval:${hash(key)}` ? generated[params.name] : data) }] };
+      const value = claims.sub === `eval:${hash(key)}` ? generated[params.name] : data;
+      if (claims.sub === `eval:${hash(key)}` && params.name === 'play') assert.deepEqual(params.arguments, { node: 'demo', mediaId });
+      result = { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
   }).listen(0, '127.0.0.1');
@@ -105,7 +105,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const oauth = (roles: string[]) => provider.issueAccess('member', { subject: user, guildId: '1', username: 'fixture', membershipAt: now(), roles }).access_token;
   const list = async (token: string) => (await rpc(token)).tools.map((tool: { name: string }) => tool.name).filter((name: string) => name.startsWith('cuelight__'));
   const member = oauth(['mars-2027']);
-  assert.deepEqual(await list(agent), ['cuelight__play', 'cuelight__list_nodes']);
+  assert.deepEqual((await list(agent)).sort(), ['cuelight__list_nodes', 'cuelight__play']);
   assert.deepEqual(await list(evalToken), await list(agent));
   assert(!(await list(member)).includes('cuelight__audit_events'));
   assert((await list(oauth(['organizer']))).includes('cuelight__audit_events'));
@@ -148,7 +148,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   writeFileSync(file, bytes);
   const info = statSync(file, { bigint: true });
   const ref = `generated:${filename}:${info.dev}:${info.ino}:${info.ctimeNs}`;
-  const args = { node: 'left-1', url: ref };
+  const args = { node: 'demo', url: ref };
   assert((await rpc(member, 'play', args)).isError);
   assert((await rpc(agent, 'play', args, character.privateKey)).isError);
   assert((await rpc(evalToken, 'play', args, fixture.privateKey)).isError);
@@ -157,7 +157,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   let roles: string[] = [];
   const build = (isolated: boolean) => createMounts(env, { ...config, discordBotToken: secret() }, store,
     createPeopleNames({}), () => {}, async () => Response.json({ user: { id: user, username: 'fixture' }, roles }),
-    isolated ? { kind: isolatedGenerated, screens: ['left-1'], root: dir } : undefined)!.evaluation(`Bearer ${evalToken}`)!;
+    isolated ? { kind: isolatedGenerated, screens: [args.node], root: dir } : undefined)!.evaluation(`Bearer ${evalToken}`)!;
   const isolated = build(true);
   const run = (surface: typeof isolated, body = args) => {
     const op = 'cuelight__play';
@@ -169,7 +169,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   assert((await run(build(false))).isError);
   assert.match(JSON.stringify(await run(isolated)), /Membership required/);
   roles = ['1'];
-  assert((await run(isolated, { ...args, node: 'left-2' })).isError);
+  assert((await run(isolated, { ...args, node: 'other' })).isError);
   assert((await run(isolated, { ...args, url: screen.url })).isError);
   assert.equal(calls.length, 8);
   assert.equal((await run(isolated)).structuredContent?.playing, true);

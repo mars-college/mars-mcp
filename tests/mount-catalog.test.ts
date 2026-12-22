@@ -30,7 +30,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const products = {
     cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder',
       'tune','now_playing','skins','channel_audit'],
-    cuelight: ['list_nodes','play','list_releases','list_assets','screenshot'],
+    cuelight: ['list_nodes','play','clear_override','now_playing','list_releases','list_assets','screenshot'],
   };
   let offline = false;
   const calls: string[] = [];
@@ -55,7 +55,8 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
       const server = new Server({ name: prefix, version: '1' }, { capabilities: { tools: {} } });
       server.setRequestHandler(ListToolsRequestSchema, ({ params }) => {
         const names = products[prefix];
-        const tools = names.map((name): Tool => ({ name, inputSchema: { type: 'object', additionalProperties: false },
+        const tools = names.map((name): Tool => ({ name, inputSchema: { type: 'object', additionalProperties: false,
+          ...(name === 'play' && { properties: { override: { type: 'boolean' }, for_seconds: { type: 'integer' } } }) },
           annotations: name === 'tune' || name === 'now_playing' ? annotations[name] : undefined,
           _meta: { 'mcp/role': name === names.at(-1) ? 'organizer' : 'member' } }));
         if (!params?.cursor) return { tools: [tools[0]!, { name: 'unclassified', inputSchema: { type: 'object' } }],
@@ -134,7 +135,8 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     const { tools } = await client.listTools();
     return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
   }
-  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play'].sort();
+  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`),
+    'cuelight__list_nodes', 'cuelight__play', 'cuelight__clear_override', 'cuelight__now_playing'].sort();
   const common = [...active, 'cable__skins', 'cuelight__list_releases', 'cuelight__list_assets'].sort();
   assert.deepEqual(await catalog(chiba), active);
   assert.deepEqual(await catalog(member), common);
@@ -265,6 +267,23 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   }
   assert((await signed(stepClient, tune, { ...targetScreen, direction: 'next' })).isError);
   assert.deepEqual(calls.slice(-2), [tune, tune].map(name => `${name}:eval:member`));
+  for (const name of ['cuelight__clear_override', 'cuelight__now_playing']) {
+    assert((await chiba.callTool({ name, arguments: targetScreen })).isError);
+    assert(!(await signed(chiba, name, targetScreen)).isError);
+  }
+  const play = 'cuelight__play';
+  const schema = hostTools.find(t => t.name === play)!.inputSchema.properties!;
+  assert('for_seconds' in schema && !('override' in schema));
+  assert('override' in (await member.listTools()).tools.find(t => t.name === play)!.inputSchema.properties!);
+  assert((await signed(chiba, play, { ...targetScreen, mediaId: randomUUID(), override: false })).isError);
+  for (let i = 0; i < 20; i++) {
+    assert(!(await signed(chiba, play, { ...targetScreen, mediaId: randomUUID(), for_seconds: 100_000 })).isError);
+  }
+  const args = { node: 'Other screen', url: 'https://example.org/video.mp4' };
+  assert.match(JSON.stringify(await member.callTool({ name: play, arguments: args })), /Too many play requests/);
+  assert(!(await signed(chiba, 'cuelight__clear_override', targetScreen)).isError);
+  t.mock.timers.tick(60_000);
+  assert(!(await member.callTool({ name: play, arguments: args })).isError);
   offline = true;
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);
