@@ -8,6 +8,7 @@ import { createServer as createTLS } from 'node:https';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -30,7 +31,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const products = {
     cable: ['channels','channel_create','channel_update','channel_retire','channel_delete','lineup_add','lineup_reorder',
       'tune','now_playing','lineup_remove','block_create','skins','channel_audit'],
-    cuelight: ['list_nodes','play','clear_override','now_playing','put_node_assignment','get_node_status','list_releases','list_assets','screenshot'],
+    cuelight: ['list_nodes','play','import_media','clear_override','now_playing','put_node_assignment','get_node_status','list_releases','list_assets','screenshot'],
   };
   let offline = false;
   const calls: string[] = [];
@@ -56,7 +57,11 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
       server.setRequestHandler(ListToolsRequestSchema, ({ params }) => {
         const names = products[prefix];
         const tools = names.map((name): Tool => ({ name, inputSchema: { type: 'object', additionalProperties: false,
-          ...(name === 'play' && { properties: { override: { type: 'boolean' }, for_seconds: { type: 'integer' } } }) },
+          ...(name === 'play' && { properties: { node: { type: 'string' }, url: { type: 'string' },
+            mediaId: { type: 'string', format: 'uuid' }, override: { type: 'boolean' }, for_seconds: { type: 'integer' } },
+            required: ['node'], oneOf: [{ required: ['url'] }, { required: ['mediaId'] }] }),
+          ...(name === 'import_media' && { properties: { url: { type: 'string' }, frameOrigin: { type: 'string' } },
+            required: ['url'] }) },
           annotations: name === 'tune' || name === 'now_playing' ? annotations[name] : undefined,
           _meta: { 'mcp/role': name === names.at(-1) ? 'organizer' : 'member' } }));
         if (!params?.cursor) return { tools: [tools[0]!, { name: 'unclassified', inputSchema: { type: 'object' } }],
@@ -135,7 +140,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     const { tools } = await client.listTools();
     return tools.map(t => t.name).filter(name => /^(?:cable|cuelight)_/.test(name)).sort();
   }
-  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play',
+  const active = [...products.cable.slice(0,-2).map(n => `cable__${n}`), 'cuelight__list_nodes', 'cuelight__play', 'cuelight__import_media',
     'cuelight__clear_override', 'cuelight__now_playing',
     'cuelight__put_node_assignment', 'cuelight__get_node_status'].sort();
   const common = [...active, 'cable__skins', 'cuelight__list_releases', 'cuelight__list_assets'].sort();
@@ -273,6 +278,34 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     assert((await chiba.callTool({ name, arguments: targetScreen })).isError);
     assert(!(await signed(chiba, name, targetScreen)).isError);
   }
+  await t.test('Chiba advertises disjoint write and job status schemas for play and import_media', () => {
+    const validator = new AjvJsonSchemaValidator();
+    const url = 'https://example.org/page', mediaId = randomUUID(), node = 'gallery';
+    const job = 'mj-0123456789abcdef', requesterProof = 'proof';
+    for (const name of ['cuelight__play', 'cuelight__import_media']) {
+      const advertised = hostTools.find(tool => tool.name === name);
+      assert(advertised, name);
+      assert.equal(advertised.inputSchema.additionalProperties, false);
+      const validate = validator.getValidator(advertised.inputSchema);
+      const writes = name === 'cuelight__play' ? [{ node, url }, { node, mediaId }] : [{ url }, { url, frameOrigin: 'https://example.org' }];
+      for (const input of [...writes, { job }]) {
+        assert(validate(input).valid, name);
+        assert(validate({ ...input, requesterProof }).valid, name);
+        assert(!validate({ ...input, unexpected: true }).valid, name);
+      }
+      for (const input of writes) assert(!validate({ ...input, job, requesterProof }).valid, name);
+      for (const input of [{}, { node }, { mediaId }, { job, node }, { job, mediaId }, { job, url }, { job: 'bad' }]) {
+        assert(!validate(input).valid, name);
+      }
+      if (name === 'cuelight__play') {
+        assert(!validate({ url }).valid);
+        assert(!validate({ node, url, mediaId }).valid);
+      } else {
+        assert(!validate({ node, url }).valid);
+        assert(!validate({ job, frameOrigin: url }).valid);
+      }
+    }
+  });
   const play = 'cuelight__play';
   const schema = hostTools.find(t => t.name === play)!.inputSchema.properties!;
   assert('for_seconds' in schema && !('override' in schema));
