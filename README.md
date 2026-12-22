@@ -96,8 +96,9 @@ For a shared kiosk, set `bridge.kiosk` to `{ "subject": "kiosk:lobby",
 "publicKey": "…" }` with a separate Ed25519 public key. Pin that subject on the
 products' corresponding grants. The host must authenticate the kiosk transport
 and sign only the exact admitted user run. A kiosk proof never identifies a
-Discord member. Kiosks can only tune or return a permitted screen to TV
-(`cable__tune`, `cuelight__clear_override`). The upstream must also set
+Discord member. Kiosks can list screens and channels, check what's on Cable,
+create channels, add or reorder shows, tune a permitted screen and return it
+to TV. They cannot start an override. The upstream must also set
 `_meta["mcp/kiosk"]` to `true`. Across both products a kiosk can make 20 calls
 in any 60 seconds, including reads. Calls are recorded under its subject.
 

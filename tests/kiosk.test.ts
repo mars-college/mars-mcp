@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync, randomUUID, sign, type KeyObject } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer, type RequestListener } from 'node:http';
+import { createServer as createTLS } from 'node:https';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { AuthStore, hash, now, secret } from '../src/auth-store.js';
@@ -18,14 +20,17 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   const signer = pair(), chat = pair(), character = pair(), voice = pair(), sub = 'kiosk:lobby';
   const calls: { role: string; sub: string; op: string }[] = [];
   let allowTune = false;
-  const service = createServer(async (req, res) => {
+  const caFile = `${root}/ca.pem`;
+  execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-x509',
+    '-subj', '/CN=control.invalid', '-addext', 'subjectAltName=DNS:control.invalid', '-days', '1', '-keyout', `${root}/key`, '-out', caFile], { stdio: 'ignore' });
+  const listener = (tools: string[]): RequestListener => async (req, res) => {
     let raw = '';
     for await (const data of req) raw += data;
     const { id, method, params } = JSON.parse(raw);
     if (id === undefined) { res.writeHead(202).end(); return; }
     let result;
     if (method === 'initialize') result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'lab', version: '1' } };
-    if (method === 'tools/list') result = { tools: ['channels', 'channel_create', 'channel_retire', 'tune', 'now_playing'].map(name => ({
+    if (method === 'tools/list') result = { tools: tools.map(name => ({
       name, _meta: { 'mcp/role': 'member', 'mcp/kiosk': name !== 'tune' || allowTune }, inputSchema: { type: 'object', properties: {} },
     })) };
     if (method === 'tools/call') {
@@ -34,15 +39,24 @@ test('only the pinned kiosk key and service can use the reduced policy and share
       result = { content: [{ type: 'text', text: 'ok' }] };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));
-  }).listen(0, '127.0.0.1');
-  await once(service, 'listening');
-  t.after(() => { service.closeAllConnections(); service.close(); });
-  const addr = service.address(); assert(addr && typeof addr !== 'string');
+  };
+  const cable = createServer(listener(['channels', 'channel_create', 'channel_update', 'channel_retire', 'channel_delete',
+    'lineup_add', 'lineup_reorder', 'tune', 'now_playing']));
+  const control = createTLS({ key: readFileSync(`${root}/key`), cert: readFileSync(caFile) },
+    listener(['list_nodes', 'play', 'clear_override', 'now_playing']));
+  async function listen(server: typeof cable) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const addr = server.address(); assert(addr && typeof addr !== 'string');
+    return addr.port;
+  }
   const settings = {
     privateKey: signer.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64url'),
     bridge: { service: 'chat', publicKey: spki(chat.publicKey), kiosk: { subject: sub, publicKey: spki(voice.publicKey) } },
     characterBridge: { service: 'character', publicKey: spki(character.publicKey) },
-    upstreams: [{ prefix: 'cable', url: `http://127.0.0.1:${addr.port}/mcp`, bearer: secret() }],
+    upstreams: [{ prefix: 'cable', url: `http://127.0.0.1:${await listen(cable)}/mcp`, bearer: secret() },
+      { prefix: 'cuelight', url: `https://control.invalid:${await listen(control)}/mcp`, caFile, bearer: secret() }],
   };
   const config = { databasePath: `${root}/private/store.db`, issuer: 'https://example.org', resource: 'https://example.org/mcp',
     discordGuildId: '1', discordBotToken: secret(), roleMap: {}, discordClientId: '', discordClientSecret: '', sessionTtl: 900 };
@@ -76,10 +90,21 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   assert((await send(tune, signed, { channel: 1 })).isError);
   assert(!(await send(tune, signed)).isError);
   assert((await send(tune, signed)).isError);
-  assert((await send('cable__channel_retire')).isError);
-  assert((await send('cable__now_playing')).isError);
-  const results = await Promise.all(Array.from({ length: 17 }, () => send()));
-  assert.equal(results.filter(r => !r.isError).length, 16);
+  // The deployed voice guard's seven operations, plus Back to TV. Even
+  // upstream opt-in cannot add host-only tools to this set.
+  const allowed = [tune, 'cable__channels', 'cable__channel_create', 'cable__lineup_add', 'cable__lineup_reorder',
+    'cable__now_playing', 'cuelight__list_nodes', 'cuelight__clear_override'];
+  for (const name of allowed.slice(1)) {
+    const args = name === 'cable__channel_create' ? { name: 'Forecast', number: 67 } : {};
+    assert(!(await send(name, proof(name, voice.privateKey, sub, now(), args), args)).isError, name);
+  }
+  const forbidden = ['cable__channel_update', 'cable__channel_retire', 'cable__channel_delete', 'cuelight__now_playing', 'cuelight__play'];
+  for (const name of forbidden) assert((await send(name)).isError, name);
+  assert.deepEqual(calls.map(row => row.op), allowed.map(name => name.split('__')[1]));
+  t.mock.timers.tick(60_000);
+  assert(!(await send('cuelight__list_nodes')).isError);
+  const results = await Promise.all(Array.from({ length: 20 }, () => send()));
+  assert.equal(results.filter(r => !r.isError).length, 19);
   store.close(); store = new AuthStore(config.databasePath); mount = open();
   t.mock.timers.tick(59_999);
   assert((await send()).isError);
@@ -88,8 +113,8 @@ test('only the pinned kiosk key and service can use the reduced policy and share
   const createOp = 'cable__channel_create';
   const unsafe = { name: 'Test', standby: true };
   assert((await send(createOp, proof(createOp, voice.privateKey, sub, now(), unsafe), unsafe)).isError);
-  assert.equal(calls.length, 18);
-  assert(calls.every(row => row.role === 'kiosk' && row.sub === sub && row.op === 'tune'));
+  assert.equal(calls.length, allowed.length + 21);
+  assert(calls.every(row => row.role === 'kiosk' && row.sub === sub));
   assert.deepEqual(messages.map(m => JSON.parse(m).outcome).filter(status => status !== 'ok'),
-    ['denied', 'denied', 'denied', 'limited', 'limited', 'denied']);
+    ['denied', ...forbidden.map(() => 'denied'), 'limited', 'limited', 'denied']);
 });
