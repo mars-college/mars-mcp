@@ -60,7 +60,9 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
       assert.equal(claims.op, params.name);
       if (params.name === 'append_upload') assert.equal(params.arguments.data, bytes.toString('base64'));
       const value = claims.sub === `eval:${hash(key)}` ? generated[params.name] : data;
-      if (claims.sub === `eval:${hash(key)}` && params.name === 'play') assert.deepEqual(params.arguments, { node: 'demo', mediaId });
+      if (claims.sub === `eval:${hash(key)}` && params.name === 'play') {
+        assert.deepEqual(params.arguments, { node: 'demo', nodeId, expectedGeneration: 4, mediaId });
+      }
       result = { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
     }
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }));

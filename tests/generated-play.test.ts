@@ -77,7 +77,9 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
     assert.equal(result.structuredContent?.mediaId, mediaId);
   }
   assert.equal(plays.length, requests.length);
-  assert.deepEqual(new Set(plays), new Set(requests.map(args => ({ ...args, mediaId }))));
+  assert.deepEqual(new Set(plays), new Set(requests.map((args, i) => ({
+    ...args, mediaId, nodeId: screens[i]!.id, expectedGeneration: screens[i]!.desiredGeneration,
+  }))));
   assert.equal(uploads, 1);
   assert.equal(created, 1);
 
@@ -85,13 +87,50 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
   for (const policy of [{ until_end: true }, { until_time: '2035-01-02T10:00:00-08:00' }]) {
     assert.equal(await play('member', { node: 'hall', url, ...policy }, t.signal, async (op, args) => {
       if (op !== 'play') return delegate(op, args);
-      assert.deepEqual(args, { node: 'hall', mediaId, ...policy });
+      assert.deepEqual(args, { node: 'hall', nodeId: screens[1]!.id, expectedGeneration: 3, mediaId, ...policy });
       return refused;
     }), refused);
   }
   for (const invalid of [{ mediaId }, { for_seconds: 10, until_end: true }, { until_end: false }]) {
     assert((await play('member', { node: 'hall', url, ...invalid }, t.signal, delegate)).isError);
   }
+});
+
+for (const change of ['new assignment', 'name reused']) test(`generated play cannot follow a ${change} during upload`, async t => {
+  const { root, bytes, reference } = file(t);
+  const screen = { name: 'Gallery', id: randomUUID(), desiredGeneration: 4 };
+  const uploadId = randomUUID(), mediaId = randomUUID();
+  let current: string | undefined;
+  let attempts = 0;
+  const result = await generatedPlayer(root)('member', { node: 'gallery', url: reference() }, t.signal, async (op, args) => {
+    switch (op) {
+      case 'list_nodes': return reply({ items: [screen] });
+      case 'create_upload': return reply({ id: uploadId, maxChunkBytes: bytes.length });
+      case 'append_upload':
+        if (change === 'new assignment') screen.desiredGeneration++;
+        else screen.id = randomUUID();
+        current = 'other content';
+        return reply({ uploadOffset: bytes.length });
+      case 'complete_upload':
+        return reply({ id: randomUUID(), artifact: { digest: createHash('sha256').update(bytes).digest('hex') } });
+      case 'create_media': return reply({ id: mediaId, kind: 'file' });
+      case 'play':
+        attempts++;
+        assert.equal(args.node, 'Gallery');
+        // A name-only play would replace whatever is at this name now.
+        if ((args.nodeId !== undefined && args.nodeId !== screen.id) ||
+            (args.expectedGeneration !== undefined && args.expectedGeneration !== screen.desiredGeneration)) {
+          return { ...reply({ message: 'The screen changed.' }), isError: true };
+        }
+        current = mediaId;
+        return reply({ playing: true });
+      default: throw new Error(op);
+    }
+  });
+  assert.equal(attempts, 1);
+  assert.equal(current, 'other content');
+  assert(result.isError);
+  assert.match(JSON.stringify(result.content), /screen changed/);
 });
 
 test('rejects traversal, links, swapped inode, malformed or oversized media before any upload', async t => {
