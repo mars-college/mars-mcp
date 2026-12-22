@@ -12,7 +12,9 @@ const input = z.strictObject({
   for_seconds: z.int().positive().optional(), until_time: z.iso.datetime({ offset: true }).optional(),
   until_end: z.literal(true).optional(),
 }).refine(({ for_seconds, until_time, until_end }) => [for_seconds, until_time, until_end].filter(Boolean).length <= 1);
-const node = z.object({ id: z.uuid(), name: z.string(), desiredGeneration: z.int().nonnegative().optional() });
+const node = z.object({
+  id: z.uuid(), name: z.string(), desiredGeneration: z.int().nonnegative().optional(), choiceRevision: z.int().nonnegative(),
+});
 const nodes = z.object({ items: z.array(node), page: z.object({ nextCursor: z.string().nullish() }).optional() });
 const upload = z.object({ id: z.uuid(), maxChunkBytes: z.int().positive() });
 const appended = z.object({ uploadOffset: z.int().positive() });
@@ -108,9 +110,9 @@ export function generatedPlayer(root = '/data/mars/.openclaw/media') {
     }
     if (!target || cursor) return refused('Could not identify one screen by that name.');
     if (!target.desiredGeneration) return refused('Assign content to that screen before playing a generated file.');
-    // Pin this request, not the shared upload. Control checks the name, ID
-    // and generation together when it commits the override.
-    const { name: screen, id: nodeId, desiredGeneration: expectedGeneration } = target;
+    // Pin each choice before the shared upload. A tune can change the
+    // channel without changing the screen's assignment generation.
+    const { name: screen, id: nodeId, desiredGeneration: expectedGeneration, choiceRevision: expectedChoiceRevision } = target;
     const key = `${subject}:${url}`;
     let pending = published.get(key);
     if (!pending) {
@@ -122,6 +124,6 @@ export function generatedPlayer(root = '/data/mars/.openclaw/media') {
     let item;
     try { item = await pending; } catch { return refused('Could not upload this generated file.'); }
     signal.throwIfAborted();
-    return delegate('play', { node: screen, nodeId, expectedGeneration, mediaId: item.id, ...policy });
+    return delegate('play', { node: screen, nodeId, expectedGeneration, expectedChoiceRevision, mediaId: item.id, ...policy });
   };
 }

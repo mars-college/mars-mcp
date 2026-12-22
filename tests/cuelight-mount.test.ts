@@ -28,7 +28,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
   const uploadId = randomUUID(), assetId = randomUUID(), mediaId = randomUUID(), nodeId = randomUUID();
   const bytes = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
   const generated: Record<string, unknown> = {
-    list_nodes: { items: [{ name: 'demo', id: nodeId, desiredGeneration: 4 }] },
+    list_nodes: { items: [{ name: 'demo', id: nodeId, desiredGeneration: 4, choiceRevision: 9 }] },
     create_upload: { id: uploadId, maxChunkBytes: 750_000 }, append_upload: { uploadOffset: bytes.length },
     complete_upload: { id: assetId, artifact: { digest: createHash('sha256').update(bytes).digest('hex') } },
     create_media: { kind: 'file', id: mediaId }, play: { mediaId, playing: true },
@@ -61,7 +61,7 @@ test('pinned TLS control mount isolates character, Discord and one-shot screen f
       if (params.name === 'append_upload') assert.equal(params.arguments.data, bytes.toString('base64'));
       const value = claims.sub === `eval:${hash(key)}` ? generated[params.name] : data;
       if (claims.sub === `eval:${hash(key)}` && params.name === 'play') {
-        assert.deepEqual(params.arguments, { node: 'demo', nodeId, expectedGeneration: 4, mediaId });
+        assert.deepEqual(params.arguments, { node: 'demo', nodeId, expectedGeneration: 4, expectedChoiceRevision: 9, mediaId });
       }
       result = { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
     }

@@ -22,7 +22,9 @@ function file(t: TestContext, video = false) {
   };
   return { root, dir, name, path, bytes, reference };
 }
-const screens = ['lobby', 'hall'].map((name, index) => ({ name, id: randomUUID(), desiredGeneration: index + 2 }));
+const screens = ['lobby', 'hall'].map((name, index) => ({
+  name, id: randomUUID(), desiredGeneration: index + 2, choiceRevision: index * 5,
+}));
 const reply = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }] });
 
 for (const video of [false, true]) test(`two overrides share one verified ${video ? 'video' : 'image'} and retain separate return policies`, async t => {
@@ -37,7 +39,7 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
   async function delegate(op: string, args: Record<string, unknown>) {
     switch (op) {
       case 'list_nodes': return reply({ items: args.cursor ? screens.slice(1) : [
-        { name: 'unassigned', id: randomUUID() }, screens[0],
+        { name: 'unassigned', id: randomUUID(), choiceRevision: 0 }, screens[0],
       ], page: { nextCursor: args.cursor ? null : 'next' } });
       case 'create_upload':
         uploads++;
@@ -79,6 +81,7 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
   assert.equal(plays.length, requests.length);
   assert.deepEqual(new Set(plays), new Set(requests.map((args, i) => ({
     ...args, mediaId, nodeId: screens[i]!.id, expectedGeneration: screens[i]!.desiredGeneration,
+    expectedChoiceRevision: screens[i]!.choiceRevision,
   }))));
   assert.equal(uploads, 1);
   assert.equal(created, 1);
@@ -87,7 +90,7 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
   for (const policy of [{ until_end: true }, { until_time: '2035-01-02T10:00:00-08:00' }]) {
     assert.equal(await play('member', { node: 'hall', url, ...policy }, t.signal, async (op, args) => {
       if (op !== 'play') return delegate(op, args);
-      assert.deepEqual(args, { node: 'hall', nodeId: screens[1]!.id, expectedGeneration: 3, mediaId, ...policy });
+      assert.deepEqual(args, { node: 'hall', nodeId: screens[1]!.id, expectedGeneration: 3, expectedChoiceRevision: 5, mediaId, ...policy });
       return refused;
     }), refused);
   }
@@ -96,9 +99,9 @@ for (const video of [false, true]) test(`two overrides share one verified ${vide
   }
 });
 
-for (const change of ['new assignment', 'name reused']) test(`generated play cannot follow a ${change} during upload`, async t => {
+for (const change of ['new assignment', 'reused name', 'same-generation MCP tune']) test(`generated play cannot overwrite a ${change} during upload`, async t => {
   const { root, bytes, reference } = file(t);
-  const screen = { name: 'Gallery', id: randomUUID(), desiredGeneration: 4 };
+  const screen = { name: 'Gallery', id: randomUUID(), desiredGeneration: 4, choiceRevision: 7 };
   const uploadId = randomUUID(), mediaId = randomUUID();
   let current: string | undefined;
   let attempts = 0;
@@ -108,7 +111,8 @@ for (const change of ['new assignment', 'name reused']) test(`generated play can
       case 'create_upload': return reply({ id: uploadId, maxChunkBytes: bytes.length });
       case 'append_upload':
         if (change === 'new assignment') screen.desiredGeneration++;
-        else screen.id = randomUUID();
+        else if (change === 'reused name') screen.id = randomUUID();
+        else screen.choiceRevision++;
         current = 'other content';
         return reply({ uploadOffset: bytes.length });
       case 'complete_upload':
@@ -119,7 +123,8 @@ for (const change of ['new assignment', 'name reused']) test(`generated play can
         assert.equal(args.node, 'Gallery');
         // A name-only play would replace whatever is at this name now.
         if ((args.nodeId !== undefined && args.nodeId !== screen.id) ||
-            (args.expectedGeneration !== undefined && args.expectedGeneration !== screen.desiredGeneration)) {
+            (args.expectedGeneration !== undefined && args.expectedGeneration !== screen.desiredGeneration) ||
+            (args.expectedChoiceRevision !== undefined && args.expectedChoiceRevision !== screen.choiceRevision)) {
           return { ...reply({ message: 'The screen changed.' }), isError: true };
         }
         current = mediaId;
