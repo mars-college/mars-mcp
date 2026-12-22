@@ -8,7 +8,7 @@ import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
 import { hash, now, secret } from '../src/auth-store.js';
 import type { AuthConfig } from '../src/auth-types.js';
-import { callTimeoutMs, homeTools } from '../src/mounts.js';
+import { callTimeoutMs, chibaOnlyHomeTools, homeTools } from '../src/mounts.js';
 import { readPeriod, readTime } from '../src/when.js';
 
 const ZONE = 'America/Los_Angeles';
@@ -86,7 +86,8 @@ test('home mount, Chiba tool ceiling, read-only saturn-agent reader, and toleran
   const cable = await upstream(t, cableBearer, delegationKey.publicKey, [{ name: 'channels', role: 'member' }, { name: 'tune', role: 'member' },
     { name: 'now_playing', role: 'member' }, { name: 'channel_create', role: 'member' }, { name: 'channel_delete', role: 'organizer' }], calls);
   const home = await upstream(t, homeBearer, delegationKey.publicKey, [{ name: 'lights_set', role: 'member' },
-    { name: 'light_schedule_add', role: 'member' }, { name: 'weather', role: 'member' }, { name: 'not_for_chiba', role: 'member' }], calls);
+    { name: 'light_schedule_add', role: 'member' }, { name: 'weather', role: 'member' }, { name: 'not_for_chiba', role: 'member' },
+    { name: 'camera_look', role: 'member' }], calls);
   const config: AuthConfig = { issuer: 'https://example.org', resource: 'https://example.org/mcp', databasePath: ':memory:',
     sessionTtl: 900, discordGuildId: '1', discordBotToken: 'fixture', discordClientId: '', discordClientSecret: '',
     roleMap: { '10': 'mars-2027', '20': 'organizer' }, servicePrincipals: [
@@ -120,7 +121,7 @@ test('home mount, Chiba tool ceiling, read-only saturn-agent reader, and toleran
   // Configuration: a reader may not be a bridge; "home" is a valid prefix and three upstreams fit.
   assert.throws(() => start(mounts({ readers: [{ service: 'host', actsAs: gene }] })), /Invalid MCP mount/);
   assert.throws(() => start(mounts({ readers: [{ service: 'x', actsAs: 'gene' }] })), /Invalid MCP mount/);
-  const { app, store } = start(mounts());
+  const { app, store, provider } = start(mounts());
   const server = createServer(app).listen(0, '127.0.0.1'); await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); store.close(); });
   const bound = server.address(); assert(bound && typeof bound !== 'string');
@@ -141,10 +142,17 @@ test('home mount, Chiba tool ceiling, read-only saturn-agent reader, and toleran
   }
 
   // Chiba (the bridge service) sees the home tools in its ceiling, never an unlisted or organizer tool.
-  assert.equal(homeTools.length, 21);
+  assert.equal(homeTools.length, 25);
   const chibaNames = await names(chibaToken);
   for (const name of ['home__lights_set', 'home__light_schedule_add', 'home__weather', 'cable__tune', 'cable__channel_create']) assert(chibaNames.includes(name), name);
   assert(!chibaNames.includes('home__not_for_chiba'));
+  // Camera pictures (21 Dec 2026): Chiba only, and every one of them is in Chiba's home ceiling.
+  assert(chibaNames.includes('home__camera_look'));
+  for (const name of chibaOnlyHomeTools) assert(homeTools.includes(name), name);
+  const oauth = provider.issueAccess('member', { subject: member, guildId: '1', username: 'ana', membershipAt: now(), roles: ['member', 'mars-2027'] }).access_token;
+  const memberNames = await names(oauth);
+  assert(memberNames.includes('home__weather') && !memberNames.includes('home__camera_look'));
+  assert.match(text(await rpc(oauth, 'home__camera_look', { camera: 'Porch' })), /Tool unavailable/);
   assert(!chibaNames.includes('cable__channel_delete'));
   const lights = { lights: ['Patio'], on: true };
   const ok = await rpc(chibaToken, 'home__lights_set', { ...lights, requesterProof: proof('home__lights_set', lights) });
@@ -163,6 +171,7 @@ test('home mount, Chiba tool ceiling, read-only saturn-agent reader, and toleran
   const saturnNames = await names(saturnToken);
   assert.deepEqual(saturnNames.filter(name => name.includes('__')).sort(), ['cable__channels', 'cable__now_playing', 'cable__tune']);
   assert(!saturnNames.some(name => name.startsWith('home__')));
+  assert(!(await names(peekToken)).includes('home__camera_look'));
   for (const write of ['calendar_create_event', 'calendar_update_event', 'calendar_cancel_event', 'drive_write', 'lights_set', 'files_write']) {
     assert(!saturnNames.includes(write), write);
   }
@@ -264,5 +273,7 @@ test('campus pictures and edits get 75 s through the home mount, other mounted c
   assert.equal(callTimeoutMs('home__campus_view'), 75_000);
   assert.equal(callTimeoutMs('home__campus_edit'), 75_000);
   assert.equal(callTimeoutMs('home__campus'), 30_000);
+  assert.equal(callTimeoutMs('home__evidence_save'), 75_000);
+  assert.equal(callTimeoutMs('home__camera_look'), 30_000);
   assert.equal(callTimeoutMs('cable__channels'), 30_000);
 });

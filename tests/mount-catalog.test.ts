@@ -271,6 +271,9 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   const failed = await member.callTool({ name: 'cable__channels' });
   assert(failed.isError); assert.doesNotMatch(JSON.stringify(failed), /private upstream detail/);
   t.mock.timers.tick(31_000);
+  // A failed listing keeps the last good tools for five minutes (21 Dec 2026), then drops them.
+  assert.deepEqual(await catalog(member), common);
+  t.mock.timers.tick(5 * 60_000);
   assert.deepEqual(await catalog(member), common.filter(n => n.startsWith('cuelight__')));
   assert(!(await member.callTool({ name: 'cuelight__list_nodes' })).isError);
   offline = false;

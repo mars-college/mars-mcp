@@ -56,11 +56,34 @@ const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 const homeSelf = 'agent:chiba';   // the delegation subject when Chiba acts for itself (home-mcp accepts it)
 export const homeTools = ['lights_list', 'lights_set', 'light_schedule', 'light_schedule_add', 'light_schedule_remove',
   'weather', 'home_now', 'events', 'days', 'digest', 'search', 'timeline', 'recall', 'similar', 'power', 'air',
-  'power_watch', 'power_alert_rule', 'campus', 'campus_view', 'campus_edit'].map(name => `home__${name}`);
+  'power_watch', 'power_alert_rule', 'campus', 'campus_view', 'campus_edit',
+  'camera_look', 'event', 'look_back', 'evidence_save'].map(name => `home__${name}`);
+// Camera pictures (gene, 21 Dec 2026: "Allow pictures" for Chiba): a live still, an event's key frame, frames from the
+// recording, a still or clip saved into Chiba's workspace. Chiba only: members' own agents (OAuth) keep captions.
+export const chibaOnlyHomeTools = new Set(['home__camera_look', 'home__event', 'home__look_back', 'home__evidence_save']);
 // A mounted call gets 30 s; home-mcp's campus pictures and what-if edits get 75 s (a CPU render, which home-mcp
-// waits for up to 50 s before it hands back a job id to ask again with).
-const slowHomeTools = new Set(['home__campus_view', 'home__campus_edit']);
+// waits for up to 50 s before it hands back a job id to ask again with); a saved clip (cut, re-encoded, installed) 75 s.
+const slowHomeTools = new Set(['home__campus_view', 'home__campus_edit', 'home__evidence_save']);
 export const callTimeoutMs = (name: string) => slowHomeTools.has(name) ? 75_000 : 30_000;
+// Long mounted calls follow the job contract (20 Dec; gene's mcp/README.md "Long work: the job contract"). A web
+// import (cuelight__play / import_media of a URL, cable__lineup_add with webUrl) can outlast OpenClaw's 60 s MCP
+// request limit, so mars-mcp waits at most jobWaitMs; if the remote call isn't done it answers
+// {job, status: "working", say} and keeps the call running here. The same tool with only {"job": id} answers at once
+// from the store (chiba-social's owed results check that way and post the outcome in the conversation). Jobs live
+// in the auth store's database, so a restart keeps them; a call cut off by a restart reads as "interrupted".
+export const jobTools = new Set(['cuelight__play', 'cuelight__import_media', 'cable__lineup_add']);
+export const isJobTool = (name: string, args: Record<string, unknown>) =>
+  jobTools.has(name) && (name !== 'cable__lineup_add' || Object.hasOwn(args, 'webUrl'));
+const jobId = /^mj-[a-f0-9]{16}$/;
+const jobKeepSeconds = 2 * 86_400;
+// An identical request (same caller, member, tool and arguments) while the first is still running joins it, and one
+// that finished in the last minute gets the same answer: a retry after a timeout must not play or import twice.
+const jobSameWindowSeconds = 60;
+type MountJob = { id: string; tool: string; owner: string; boot: string; shows?: string; status: 'working' | 'done' | 'failed';
+  startedAt: number; finishedAt?: number; result?: CallToolResult; error?: string; interrupted?: boolean };
+const jobWhat = (tool: string) => tool === 'cuelight__play' ? 'putting that on the screen (the video is fetched first)'
+  : tool === 'cuelight__import_media' ? 'importing that media' : 'adding that web page or video to the lineup';
+const jobText = (body: Record<string, unknown>): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(body) }] });
 const chibaTools = [...screenTools, ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
   'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete', ...homeTools,
   // Full member-level command of Cable and Cuelight (19 Dec audit, docs/devices/screens.md in gene's repo).
@@ -184,6 +207,11 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       const options = { trustedLoopback: true, timeoutMs: 5000, maxBytes: 2 * 1024 * 1024, mount };
       let cached: Tool[] = [];
       let until = 0;
+      // gene, 21 Dec 2026: one slow or failed listing (heavy IO on saturn) must not empty the catalog, or Chiba
+      // gets "Unknown tool id". Keep the last good list for keepMs after the last success; calls then fail with a
+      // clear "could not reach" until the mount answers again or the window ends.
+      const keepMs = 5 * 60_000;
+      let lastGood = 0;
       let pending: Promise<Tool[]> | undefined;
       async function list(): Promise<Tool[]> {
         if (Date.now() < until) return cached;
@@ -191,11 +219,13 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           const next = tools.map(tool => ({ ...tool, name: prefix + tool.name }));
           const notify = until && JSON.stringify(cached) !== JSON.stringify(next);
           cached = next;
+          lastGood = Date.now();
           until = Date.now() + 30_000;
           if (notify) changed();
           return cached;
         }, () => {
           until = Date.now() + 5000;
+          if (cached.length && Date.now() - lastGood < keepMs) return cached;
           const notify = cached.length;
           cached = [];
           if (notify) changed();
@@ -231,6 +261,85 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       });
       return data.sub;
     }
+    // ---- long calls: the job store (see jobTools) ----
+    const boot = randomUUID();
+    const jobWaitMs = Math.max(100, Number(env.MARS_MCP_JOB_WAIT_MS) || 40_000);
+    const jobCeilingMs = Math.max(jobWaitMs, Number(env.MARS_MCP_JOB_CEILING_MS) || 30 * 60_000);
+    const saveJob = (job: MountJob) => store.put('mount-job', job.id, job, job.startedAt + jobKeepSeconds);
+    function pendingShape(job: MountJob, joined = false): CallToolResult {
+      return jobText({ job: job.id, status: 'working', tool: job.tool, ...(job.shows && { shows: job.shows }),
+        startedAt: new Date(job.startedAt * 1000).toISOString(),
+        ...(joined && { note: 'the same request was already running; this is that job, not a second one' }),
+        say: `Still ${jobWhat(job.tool)}: it takes a while. Tell them it's under way and that the outcome will be ` +
+          `posted here when it's done. Don't call it again and don't say it failed or timed out; to check yourself, ` +
+          `call this tool with only {"job": "${job.id}"}.` });
+    }
+    // What a check returns: the pending shape, the finished result led by a contract line, or {status: "failed"}.
+    function answer(job: MountJob): CallToolResult {
+      if (job.status === 'working') return pendingShape(job);
+      if (job.status === 'failed') return jobText({ job: job.id, status: 'failed', tool: job.tool, error: job.error,
+        ...(job.interrupted && { interrupted: true }) });
+      const result = job.result ?? { content: [] };
+      const words = result.content.filter(c => c.type === 'text').map(c => (c as { text: string }).text).join(' ');
+      if (result.isError) return jobText({ job: job.id, status: 'failed', tool: job.tool, error: words.slice(0, 600) || 'the tool returned an error' });
+      let summary: unknown = result.structuredContent;
+      if (summary === undefined) { try { summary = JSON.parse(words); } catch { summary = words.slice(0, 2000); } }
+      return { ...result, content: [{ type: 'text', text: JSON.stringify({ job: job.id, status: 'done', tool: job.tool,
+        ok: true, finishedAt: new Date((job.finishedAt ?? now()) * 1000).toISOString(), result: summary }) }, ...result.content] };
+    }
+    function readJob(id: string, owner: string): MountJob | undefined {
+      const job = store.get<MountJob>('mount-job', id);
+      if (!job || job.owner !== owner) return undefined;
+      if (job.status === 'working' && job.boot !== boot) {
+        // mars-mcp restarted while the remote call was running: its answer is lost. Say so, never guess.
+        Object.assign(job, { status: 'failed', interrupted: true, finishedAt: now(), error: 'mars-mcp restarted while ' +
+          'this was running, so its outcome is unknown: it may or may not have happened. Look before trying again ' +
+          '(the screen, or the media list).' });
+        saveJob(job);
+      } else if (job.status === 'working' && (now() - job.startedAt) * 1000 > jobCeilingMs + 60_000) {
+        Object.assign(job, { status: 'failed', finishedAt: now(), error: `no answer after ${Math.round(jobCeilingMs / 60_000)} minutes` });
+        saveJob(job);
+      }
+      return job;
+    }
+    // Run a slow remote call as a job: wait up to jobWaitMs, else hand back the pending shape and finish in the
+    // background. The remote call gets its own deadline, never the request's signal (the caller leaving must not
+    // cancel work a member asked for).
+    async function runAsJob(name: string, owner: string, same: string, shows: string,
+      call: (signal: AbortSignal) => Promise<CallToolResult>): Promise<CallToolResult> {
+      const sameKey = hash(same);
+      const prior = store.get<string>('mount-job-same', sameKey);
+      const previous = prior ? readJob(prior, owner) : undefined;
+      if (previous?.status === 'working') return pendingShape(previous, true);
+      if (previous?.status === 'done' && now() - (previous.finishedAt ?? 0) <= jobSameWindowSeconds) return previous.result!;
+      const job: MountJob = { id: 'mj-' + randomUUID().replace(/-/g, '').slice(0, 16), tool: name, owner, boot, shows: shows || undefined, status: 'working', startedAt: now() };
+      saveJob(job);
+      store.put('mount-job-same', sameKey, job.id, job.startedAt + jobKeepSeconds);
+      let full: CallToolResult | undefined;
+      const work = call(AbortSignal.timeout(jobCeilingMs)).then(result => {
+        full = result;
+        // Keep what a check needs; a huge answer is cut to its text.
+        const size = JSON.stringify(result).length;
+        const kept: CallToolResult = size <= 256 * 1024 ? result : { isError: result.isError,
+          content: [{ type: 'text', text: result.content.filter(c => c.type === 'text').map(c => (c as { text: string }).text).join(' ').slice(0, 8000) }] };
+        Object.assign(job, { status: 'done', finishedAt: now(), result: kept });
+      }, (error: unknown) => {
+        Object.assign(job, { status: 'failed', finishedAt: now(),
+          error: error instanceof Error && error.message ? error.message.slice(0, 300) : 'the mounted tool could not be reached' });
+      }).then(() => {
+        saveJob(job);
+        console.info(JSON.stringify({ mountJob: job.id, tool: name, status: job.status, seconds: (job.finishedAt ?? now()) - job.startedAt }));
+      }).catch(() => console.error(`[mars-mcp] mount job ${job.id} could not be saved`));
+      let timer: NodeJS.Timeout | undefined;
+      const settled = await Promise.race([work.then(() => true), new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), jobWaitMs); })]);
+      clearTimeout(timer);
+      if (settled) {
+        if (job.status === 'done') return full ?? job.result!;
+        throw new Error(job.error);
+      }
+      console.info(JSON.stringify({ mountJob: job.id, tool: name, status: 'working', waitedMs: jobWaitMs }));
+      return pendingShape(job);
+    }
     function tools(auth: AuthInfo, window?: z.output<typeof evalWindow>): MountedTools | undefined {
       const { subject, ownerId, roles } = auth.extra ?? {};
       const service = isServicePrincipal(auth);
@@ -254,6 +363,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
         // Never publish or pass through a credential-producing operation, even
         // if a product marks it as member-accessible or uses our local alias.
         if (tool.name === prepareTool || tool.name === mintTool || tool.name === editorTool.name) return false;
+        if (chibaOnlyHomeTools.has(tool.name) && !chiba) return false;
         return (!limitedTools || limitedTools.includes(tool.name)) &&
           (role === 'member' || role === 'organizer' && organizer && !service);
       };
@@ -266,14 +376,23 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           // OpenClaw revalidates the resolved tool after its requester hook.
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service || reader) return tools;
-          return tools.map(tool => ({ ...tool,
-            ...((chiba || generatedLab) && tool.name === 'cuelight__play' && {
-              description: `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`,
-            }), inputSchema: {
-            ...tool.inputSchema, properties: { ...tool.inputSchema.properties, requesterProof: {
-              type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.',
-            } },
-          } }));
+          return tools.map(tool => {
+            // A long call may answer {job, status: "working"}; the same tool with only {"job": id} checks on it.
+            const long = !window && jobTools.has(tool.name);
+            const required = long ? (tool.inputSchema.required ?? []) : undefined;
+            const generatedHint = (chiba || generatedLab) && tool.name === 'cuelight__play';
+            const description = !generatedHint && !long ? tool.description : (generatedHint
+              ? `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`
+              : tool.description ?? '') + (long ? ` A web import can take minutes: then the answer is {job, status: "working", say} and ` +
+                `the outcome is posted in the conversation by itself. To check on it, send only {"job": "<id>"}` +
+                (required!.length ? ` (otherwise ${required!.join(', ')} ${required!.length > 1 ? 'are' : 'is'} required).` : '.') : '');
+            const { required: _dropped, ...schema } = tool.inputSchema;
+            return { ...tool, description, inputSchema: {
+              ...(long ? schema : tool.inputSchema), properties: { ...tool.inputSchema.properties,
+                ...(long && { job: { type: 'string', pattern: jobId.source, description: 'Only to check on a long call: the job id it returned. Send nothing else with it.' } }),
+                requesterProof: { type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.' } },
+            } };
+          });
         },
         async call(name, input, signal) {
           const fail = (text: string): CallToolResult => ({ isError: true, content: [{ type: 'text', text }] });
@@ -282,6 +401,13 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || (delivery ? !chiba || !editor : limitedTools && !limitedTools.includes(name))) return fail('Tool unavailable.');
           if ((!service || reader) && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          // A check on a long call: only {"job": id}, answered from the store for the caller that started it. It
+          // starts nothing and reaches no remote, so it needs no fresh requester proof (owed results check this way).
+          const owner = service ? `service:${String(subject)}` : `member:${user.data}`;
+          if (!window && jobTools.has(name) && Object.keys(args).length === 1 && Object.hasOwn(args, 'job')) {
+            const job = typeof args.job === 'string' && jobId.test(args.job) ? readJob(args.job, owner) : undefined;
+            return job ? answer(job) : fail(`No mount job ${String(args.job).slice(0, 40)} (jobs are kept 2 days).`);
+          }
           const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
           if (generatedLab && (!generated || !generatedLab.screens.includes(String(args.node)))) return fail('Outside the evaluation grant.');
           if (generated && !chiba && !generatedLab) return fail('Generated playback is unavailable.');
@@ -396,7 +522,8 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               return true;
             })) return fail('Evaluation operation already used.');
             const actor = window ? `eval:${hash(window.publicKey)}` : sub;
-            const delegate = (target: typeof sources[number], op: string, args: Record<string, unknown>, correlation: string, timeoutMs: number) => {
+            const delegate = (target: typeof sources[number], op: string, args: Record<string, unknown>, correlation: string, timeoutMs: number,
+              ownSignal?: AbortSignal) => {
               const iat = now();
               if (window && window.expiresAt <= iat) throw new Error('Evaluation expired');
               const claims = { type: 'mcp-delegation-v1', iss: config.issuer, aud: target.url, sub: actor,
@@ -405,7 +532,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 iat, exp: Math.min(iat + 45, window?.expiresAt ?? Infinity), jti: correlation, op, hash: hash(JSON.stringify(args)) };
               const encoded = Buffer.from(JSON.stringify(claims)).toString('base64url');
               const delegation = encoded + '.' + sign(null, Buffer.from(encoded), key).toString('base64url');
-              return remoteExtension(target.url, { ...target.options, signal, timeoutMs,
+              return remoteExtension(target.url, { ...target.options, signal: ownSignal ?? signal, timeoutMs,
                 mount: { ...target.options.mount, delegation } }, remote => remote.call(op, args));
             };
             if (delivery && editor) {
@@ -420,9 +547,17 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 return delegate(source, operation, body, randomUUID(), 30_000);
               });
             }
-            const importing = name === 'cuelight__play' || name === 'cuelight__import_media' ||
-              (name === 'cable__lineup_add' && Object.hasOwn(args, 'webUrl'));
-            const result = await delegate(source, op, args, jti, importing ? 250_000 : callTimeoutMs(name));
+            if (!window && isJobTool(name, args)) {
+              // A long call (a web import): a job past jobWaitMs. The delegation is signed now, before the wait.
+              const text = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? String(value).slice(0, 120) : '';
+              const where = text(args.node) ? ` on ${text(args.node)}` : text(args.channel ?? args.channelId) ? ` in channel ${text(args.channel ?? args.channelId)}` : '';
+              const shows = (text(args.url ?? args.webUrl ?? args.source) || 'that media') + where;
+              const result = await runAsJob(name, owner, JSON.stringify([owner, sub, name, args]), shows,
+                jobSignal => delegate(source, op, args, jti, jobCeilingMs, jobSignal));
+              audit(result.isError ? 'refused' : 'ok');
+              return result;
+            }
+            const result = await delegate(source, op, args, jti, isJobTool(name, args) ? 250_000 : callTimeoutMs(name));
             if (window?.lifecycle && quota && !result.isError && name !== 'cable__channel_delete') {
               const { channelId, version } = lifecycleResult.parse(result.structuredContent);
               if (version === (receipt ? 1 : 2) && (receipt || channelId === args.channelId)) {

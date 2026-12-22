@@ -162,8 +162,22 @@ for the screen's reported state. A pending tune is not confirmed playback.
 Use `cuelight__list_nodes` to find the exact screen name (`items`, then
 `page.nextCursor`), and `cuelight__play {node,url}` for a requested video
 or page. Control imports media, assigns that one screen and waits for a
-fresh player report. `playing: false` means playback is unconfirmed. Allow
-up to 250 seconds for imports, playback and Cable lineup URL additions.
+fresh player report. `playing: false` means playback is unconfirmed.
+
+Long calls are jobs (20 Dec 2026). `cuelight__play`, `cuelight__import_media`
+and `cable__lineup_add` with `webUrl` wait at most `MARS_MCP_JOB_WAIT_MS`
+(40 s). If the remote call is not done by then the answer is
+`{job: "mj-<16 hex>", status: "working", shows, say}` and the call keeps
+running inside mars-mcp (ceiling `MARS_MCP_JOB_CEILING_MS`, 30 min). Calling
+the same tool with only `{"job": id}` answers at once from the auth store
+(kind `mount-job`, kept 2 days): the pending shape; when done
+`{job, status: "done", ok: true, result}` followed by the original answer; or
+`{job, status: "failed", error}`. Only the caller that started a job can read
+it, and a check needs no requester proof (it starts nothing). A job cut off
+by a mars-mcp restart reads `failed` with `interrupted: true`. An identical
+request while one runs joins it, and one within 60 s of it finishing gets the
+same answer, so a retry cannot play or import twice. Evaluation windows keep
+the old 250 s wait. Test: `tests/mount-jobs.test.ts`.
 
 Character tools require the `mars-2027` role and an authenticated user.
 
