@@ -405,7 +405,15 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
                 (required!.length ? ` (otherwise ${required!.join(', ')} ${required!.length > 1 ? 'are' : 'is'} required).` : '.') : '');
             const { required: _dropped, ...schema } = tool.inputSchema;
             return { ...tool, description, inputSchema: {
-              ...(long ? schema : tool.inputSchema), properties: { ...tool.inputSchema.properties,
+              ...(long ? {
+                ...schema,
+                // Preserve the upstream write requirements (including play's
+                // source selector) without applying them to status requests.
+                oneOf: [
+                  { required, ...(schema.oneOf !== undefined && { oneOf: schema.oneOf }), not: { required: ['job'] } },
+                  { required: ['job'], propertyNames: { enum: ['job', 'requesterProof'] } },
+                ],
+              } : tool.inputSchema), properties: { ...tool.inputSchema.properties,
                 ...(long && { job: { type: 'string', pattern: jobId.source, description: 'Only to check on a long call: the job id it returned. Send nothing else with it.' } }),
                 requesterProof: { type: 'string', readOnly: true, description: 'Supplied by the host. Omit this field.' } },
             } };
