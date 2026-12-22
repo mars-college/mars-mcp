@@ -12,8 +12,6 @@ import { generatedPlayer } from './generated-play.js';
 import type { PeopleNames } from './people-names.js';
 
 const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
-const kioskTools = ['cuelight__list_nodes', 'cable__channels', 'cable__channel_create', 'cable__lineup_add',
-  'cable__lineup_reorder', 'cable__tune', 'cable__now_playing'];
 const kioskChannelFields = ['name', 'number', 'callsign', 'description', 'first', 'last'];
 const configSchema = z.strictObject({
   privateKey: z.string(),
@@ -84,8 +82,10 @@ type MountJob = { id: string; tool: string; owner: string; boot: string; shows?:
 const jobWhat = (tool: string) => tool === 'cuelight__play' ? 'putting that on the screen (the video is fetched first)'
   : tool === 'cuelight__import_media' ? 'importing that media' : 'adding that web page or video to the lineup';
 const jobText = (body: Record<string, unknown>): CallToolResult => ({ content: [{ type: 'text', text: JSON.stringify(body) }] });
-const chibaTools = [...screenTools, ...tuneTools, ...cableFixture, 'cable__channel_update', 'cable__lineup_add',
-  'cable__lineup_reorder', 'cable__channel_retire', 'cable__channel_delete', ...homeTools,
+const kioskTools = ['cuelight__list_nodes', 'cuelight__clear_override', 'cable__channels', 'cable__channel_create',
+  'cable__lineup_add', 'cable__lineup_reorder', 'cable__tune', 'cable__now_playing'];
+const chibaTools = [...kioskTools, 'cuelight__play', 'cuelight__now_playing',
+  'cable__channel_update', 'cable__channel_retire', 'cable__channel_delete', ...homeTools,
   // Full member-level command of Cable and Cuelight (19 Dec audit, docs/devices/screens.md in gene's repo).
   // Organizer-only tools stay out through allowed(); uploads, byte reads, software, releases and audit are left out.
   ...['channel_get', 'channel_standby', 'lineup_get', 'lineup_remove', 'presentation', 'skins', 'deployment_get',
@@ -340,6 +340,18 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
       console.info(JSON.stringify({ mountJob: job.id, tool: name, status: 'working', waitedMs: jobWaitMs }));
       return pendingShape(job);
     }
+    // Share the rolling limit across clients and screens for one verified
+    // requester. Never hold the store transaction during an upstream call.
+    function admit(bucket: string, subject: string) {
+      return store.transaction(() => {
+        const time = Date.now();
+        const recent = (store.get<number[]>(bucket, subject) ?? []).filter(at => at > time - 60_000);
+        if (recent.length >= 20) return false;
+        recent.push(time);
+        store.put(bucket, subject, recent, Math.ceil(time / 1000) + 60);
+        return true;
+      });
+    }
     function tools(auth: AuthInfo, window?: z.output<typeof evalWindow>): MountedTools | undefined {
       const { subject, ownerId, roles } = auth.extra ?? {};
       const service = isServicePrincipal(auth);
@@ -377,12 +389,17 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           // Keep upstream schemas strict and unchanged for every other client.
           if (!service || reader) return tools;
           return tools.map(tool => {
+            if (tool.name === 'cuelight__play') {
+              const properties = { ...tool.inputSchema.properties };
+              delete properties.override;
+              tool = { ...tool, description: 'Play mediaId or a public HTTPS url on one named screen until cleared. Choose at most one return time. Only playing=true confirms playback.', inputSchema: { ...tool.inputSchema, properties } };
+            }
             // A long call may answer {job, status: "working"}; the same tool with only {"job": id} checks on it.
             const long = !window && jobTools.has(tool.name);
             const required = long ? (tool.inputSchema.required ?? []) : undefined;
             const generatedHint = (chiba || generatedLab) && tool.name === 'cuelight__play';
             const description = !generatedHint && !long ? tool.description : (generatedHint
-              ? `${tool.description} For your most recent image or video generated here for this person within 10 minutes, set url to generated:current.`
+              ? tool.description + ' For the latest image or video generated here for this person within 10 minutes, set url to generated:current.'
               : tool.description ?? '') + (long ? ` A web import can take minutes: then the answer is {job, status: "working", say} and ` +
                 `the outcome is posted in the conversation by itself. To check on it, send only {"job": "<id>"}` +
                 (required!.length ? ` (otherwise ${required!.join(', ')} ${required!.length > 1 ? 'are' : 'is'} required).` : '.') : '');
@@ -401,6 +418,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           if (!source || (delivery ? !chiba || !editor : limitedTools && !limitedTools.includes(name))) return fail('Tool unavailable.');
           if ((!service || reader) && Object.hasOwn(input, 'requesterProof')) return fail('Only a trusted service may supply a requester proof.');
           const { requesterProof, ...args } = input;
+          if (service && name === 'cuelight__play' && Object.hasOwn(args, 'override')) return fail('Use play for temporary playback only.');
           // A check on a long call: only {"job": id}, answered from the store for the caller that started it. It
           // starts nothing and reaches no remote, so it needs no fresh requester proof (owed results check this way).
           const owner = service ? `service:${String(subject)}` : `member:${user.data}`;
@@ -445,17 +463,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
             let organizer = false;
             let displayName: string;
             if (isKiosk) {
-              // One rolling window for both products, including reads. Never
-              // hold the DB lock while waiting for a catalog or remote call.
-              const admitted = store.transaction(() => {
-                const time = Date.now();
-                const recent = (store.get<number[]>('kiosk-actions', sub) ?? []).filter(at => at > time - 60_000);
-                if (recent.length >= 20) return false;
-                recent.push(time);
-                store.put('kiosk-actions', sub, recent, Math.ceil(time / 1000) + 60);
-                return true;
-              });
-              if (!admitted) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
+              if (!admit('kiosk-actions', sub)) { audit('limited'); return fail('Too many kiosk requests. Try again in a minute.'); }
               if (!kioskTools.includes(name) ||
                   (name === 'cable__channel_create' && Object.keys(args).some(key => !kioskChannelFields.includes(key))) ||
                   !(await source.list()).some(tool =>
@@ -476,6 +484,9 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               if (delivery) {
                 if (!(await mountedCatalog()).editorGranted) return fail('Tool unavailable.');
               } else if (!(await source.list()).some(tool => tool.name === name && allowed(tool, organizer))) return fail('Tool unavailable.');
+              if (!window && name === 'cuelight__play' && !admit('screen-plays', sub)) {
+                return fail('Too many play requests. Try again in a minute.');
+              }
               const preferred = !window && people.permits(auth) ? await people.lookup(member.user.username) : null;
               displayName = (preferred || member.nick || member.user.global_name || member.user.username).slice(0, 128);
             }
@@ -544,7 +555,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               const catalog = await source.list();
               return await playGenerated(actor, args, signal, (operation, body) => {
                 if (!catalog.some(t => t.name === source.prefix + operation && t._meta?.['mcp/role'] === 'member')) throw new Error('Not granted');
-                return delegate(source, operation, body, randomUUID(), 30_000);
+                return delegate(source, operation, body, randomUUID(), operation === 'play' ? 250_000 : 30_000);
               });
             }
             if (!window && isJobTool(name, args)) {

@@ -22,25 +22,29 @@ function file(t: TestContext, video = false) {
   };
   return { root, dir, name, path, bytes, reference };
 }
-const screens = ['left-1', 'left-2'].map((name, index) => ({ name, id: randomUUID(), desiredGeneration: index + 2 }));
+const screens = ['lobby', 'hall'].map((name, index) => ({
+  name, id: randomUUID(), desiredGeneration: index + 2, choiceRevision: index * 5,
+}));
 const reply = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }] });
 
-for (const video of [false, true]) test(`two plays share one verified ${video ? 'video' : 'image'} and use current screen generations`, async t => {
-  const { root, bytes, reference } = file(t, video);
+for (const video of [false, true]) test(`two overrides share one verified ${video ? 'video' : 'image'} and retain separate return policies`, async t => {
+  const { root, bytes, name, reference } = file(t, video);
+  const provenance = { entryPoint: 'chiba-generated', generationRef: name.split('---')[1]!.split('.')[0] };
   const play = generatedPlayer(root);
   const url = reference();
   const uploadId = randomUUID(), assetId = randomUUID(), mediaId = randomUUID();
   const chunks: Buffer[] = [];
-  const assigned: string[] = [];
+  const plays: Record<string, unknown>[] = [];
   let uploads = 0, created = 0;
   async function delegate(op: string, args: Record<string, unknown>) {
     switch (op) {
       case 'list_nodes': return reply({ items: args.cursor ? screens.slice(1) : [
-        { name: 'unassigned', id: randomUUID() }, screens[0],
+        { name: 'unassigned', id: randomUUID(), choiceRevision: 0 }, screens[0],
       ], page: { nextCursor: args.cursor ? null : 'next' } });
       case 'create_upload':
         uploads++;
-        assert.deepEqual(args.body, { name: video ? 'chiba.mp4' : 'chiba.png', length: bytes.length, mediaType: video ? 'video/mp4' : 'image/png' });
+        assert.deepEqual(args.body, { name: video ? 'chiba.mp4' : 'chiba.png', length: bytes.length,
+          mediaType: video ? 'video/mp4' : 'image/png', ...provenance });
         return reply({ id: uploadId, maxChunkBytes: 16 });
       case 'append_upload':
         assert.equal(args.uploadId, uploadId);
@@ -54,42 +58,84 @@ for (const video of [false, true]) test(`two plays share one verified ${video ? 
       case 'create_media': {
         created++;
         const body = args.body as { kind: string; assetId: string; playback: { fit: string } };
+        assert.deepEqual(body, { ...body, ...provenance });
         assert.equal(body.kind, 'file');
         assert.equal(body.assetId, assetId);
         assert.equal(body.playback.fit, 'fit');
         return reply({ id: mediaId, kind: 'file' });
       }
-      case 'put_node_assignment': {
-        const screen = screens.find(s => s.id === args.nodeId)!;
-        assert.equal(args.ifMatch, `"generation:${screen.desiredGeneration}"`);
-        assert.deepEqual(args.body, { mediaId, expectedGeneration: screen.desiredGeneration, deliveryMode: 'stream' });
-        assigned.push(screen.name);
-        return reply({ desiredGeneration: screen.desiredGeneration + 1, releaseDigest: screen.id });
-      }
-      case 'get_node_status': {
-        const screen = screens.find(s => s.id === args.nodeId)!;
-        return reply({ observedGeneration: screen.desiredGeneration + 1, renderingReleaseDigest: screen.id,
-          reportedAt: new Date().toISOString(), currentContent: { releaseDigest: screen.id, state: 'playing' } });
+      case 'play': {
+        plays.push(args);
+        const data = { playing: true, mediaId };
+        return { ...reply(data), structuredContent: data };
       }
       default: throw new Error(op);
     }
   }
-  const results = await Promise.all(screens.map(({ name: node }) => play('member', { node, url }, t.signal, delegate)));
+  const requests = [{ node: 'lobby' }, { node: 'hall', for_seconds: 100_000 }];
+  const results = await Promise.all(requests.map(args => play('member', { ...args, url }, t.signal, delegate)));
   for (const result of results) {
     assert.equal(result.structuredContent?.playing, true);
     assert.equal(result.structuredContent?.mediaId, mediaId);
   }
-  assert.deepEqual(assigned.sort(), ['left-1', 'left-2']);
+  assert.equal(plays.length, requests.length);
+  assert.deepEqual(new Set(plays), new Set(requests.map((args, i) => ({
+    ...args, mediaId, nodeId: screens[i]!.id, expectedGeneration: screens[i]!.desiredGeneration,
+    expectedChoiceRevision: screens[i]!.choiceRevision,
+  }))));
   assert.equal(uploads, 1);
   assert.equal(created, 1);
 
-  const unconfirmed = await play('member', { node: 'left-2', url }, t.signal, (op, args) => {
-    if (op === 'get_node_status') return Promise.reject(new Error('connection closed'));
-    return delegate(op, args);
+  const refused = { isError: true, content: [{ type: 'text' as const, text: 'End reporting unsupported.' }] };
+  for (const policy of [{ until_end: true }, { until_time: '2035-01-02T10:00:00-08:00' }]) {
+    assert.equal(await play('member', { node: 'hall', url, ...policy }, t.signal, async (op, args) => {
+      if (op !== 'play') return delegate(op, args);
+      assert.deepEqual(args, { node: 'hall', nodeId: screens[1]!.id, expectedGeneration: 3, expectedChoiceRevision: 5, mediaId, ...policy });
+      return refused;
+    }), refused);
+  }
+  for (const invalid of [{ mediaId }, { for_seconds: 10, until_end: true }, { until_end: false }]) {
+    assert((await play('member', { node: 'hall', url, ...invalid }, t.signal, delegate)).isError);
+  }
+});
+
+for (const change of ['new assignment', 'reused name', 'same-generation MCP tune']) test(`generated play cannot overwrite a ${change} during upload`, async t => {
+  const { root, bytes, reference } = file(t);
+  const screen = { name: 'Gallery', id: randomUUID(), desiredGeneration: 4, choiceRevision: 7 };
+  const uploadId = randomUUID(), mediaId = randomUUID();
+  let current: string | undefined;
+  let attempts = 0;
+  const result = await generatedPlayer(root)('member', { node: 'gallery', url: reference() }, t.signal, async (op, args) => {
+    switch (op) {
+      case 'list_nodes': return reply({ items: [screen] });
+      case 'create_upload': return reply({ id: uploadId, maxChunkBytes: bytes.length });
+      case 'append_upload':
+        if (change === 'new assignment') screen.desiredGeneration++;
+        else if (change === 'reused name') screen.id = randomUUID();
+        else screen.choiceRevision++;
+        current = 'other content';
+        return reply({ uploadOffset: bytes.length });
+      case 'complete_upload':
+        return reply({ id: randomUUID(), artifact: { digest: createHash('sha256').update(bytes).digest('hex') } });
+      case 'create_media': return reply({ id: mediaId, kind: 'file' });
+      case 'play':
+        attempts++;
+        assert.equal(args.node, 'Gallery');
+        // A name-only play would replace whatever is at this name now.
+        if ((args.nodeId !== undefined && args.nodeId !== screen.id) ||
+            (args.expectedGeneration !== undefined && args.expectedGeneration !== screen.desiredGeneration) ||
+            (args.expectedChoiceRevision !== undefined && args.expectedChoiceRevision !== screen.choiceRevision)) {
+          return { ...reply({ message: 'The screen changed.' }), isError: true };
+        }
+        current = mediaId;
+        return reply({ playing: true });
+      default: throw new Error(op);
+    }
   });
-  assert.equal(unconfirmed.structuredContent?.playing, false);
-  assert.equal(unconfirmed.structuredContent?.assignedGeneration, 4);
-  assert.equal(unconfirmed.structuredContent?.mediaId, mediaId);
+  assert.equal(attempts, 1);
+  assert.equal(current, 'other content');
+  assert(result.isError);
+  assert.match(JSON.stringify(result.content), /screen changed/);
 });
 
 test('rejects traversal, links, swapped inode, malformed or oversized media before any upload', async t => {
@@ -109,7 +155,7 @@ test('rejects traversal, links, swapped inode, malformed or oversized media befo
       case 'video size': truncateSync(path, 128 * 1024 ** 2 + 1); url = reference(); break;
     }
     const operations: string[] = [];
-    const result = await generatedPlayer(root)('member', { node: 'left-1', url }, t.signal, async op => {
+    const result = await generatedPlayer(root)('member', { node: 'lobby', url }, t.signal, async op => {
       operations.push(op);
       return reply({ items: screens });
     });
