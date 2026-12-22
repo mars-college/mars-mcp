@@ -29,6 +29,8 @@ export interface LightsOptions {
   perMinute?: number;
   /** Changes per minute for one caller. */
   perCallerPerMinute?: number;
+  /** How long the lights app may repeat a command as a Govee light's state (chronicle/lights.py _SETTLE, plus a little). */
+  settleMs?: number;
   call?: Call;
   clock?: () => number;
   log?: (line: string) => void;
@@ -138,11 +140,22 @@ export class Lights {
   private readonly now: () => number;
   private readonly log: (line: string) => void;
   private readonly changes: Array<{ at: number; who: string }> = [];
+  /** Until when the lights app may answer with our own command instead of a Govee light's status. */
+  private echoUntil = 0;
 
   constructor(private readonly options: LightsOptions) {
     this.call = options.call ?? ((method, path, body) => unixCall(options.socketPath, method, path, body));
     this.now = options.clock ?? Date.now;
     this.log = options.log ?? (line => console.log(line));
+  }
+
+  /** list(), but never the echo of a command just sent: Govee lights don't acknowledge, and for 3 s the app repeats
+   * the command as their state (21 Dec: "it's holding at red" was the command read back; the strip was white). */
+  async read(): Promise<Light[]> {
+    const left = Math.min(this.echoUntil - this.now(), this.options.settleMs ?? 3_200);
+    this.echoUntil = 0;
+    if (left > 0) await new Promise(resolve => setTimeout(resolve, left));
+    return this.list();
   }
 
   async list(): Promise<Light[]> {
@@ -151,7 +164,7 @@ export class Lights {
     return (data as { lights: Light[] }).lights;
   }
 
-  /** Changes every named light; returns one line per light. Names match case-insensitively; "all" means every light. */
+  /** Changes every named light; returns one line per light, and the lights that took it without confirming (Govee). Names match case-insensitively; "all" means every light. */
   async set(who: string, names: readonly string[], change: LightChange) {
     const body = lightRequest(change);
     if (!Object.keys(body).length && change.scene === undefined) {
@@ -172,6 +185,7 @@ export class Lights {
       throw new LightsError('Too many light changes in the last minute; try again shortly.');
     }
     const results: string[] = [];
+    const unconfirmed: string[] = [];
     for (const light of targets) {
       const request = { ...body };
       if (change.scene !== undefined) {
@@ -194,8 +208,12 @@ export class Lights {
       }
       this.log(`[mars-mcp] lights ${light.id} ${Object.keys(request).join(',')} by ${who}`);
       results.push(`${light.name}: ${describe((data as { state?: LightState }).state ?? null, light)}`);
+      if (light.kind === 'govee') {
+        unconfirmed.push(light.name);
+        this.echoUntil = this.now() + (this.options.settleMs ?? 3_200);
+      }
     }
-    return results;
+    return { results, unconfirmed };
   }
 }
 
@@ -271,7 +289,7 @@ export function registerLightsTools(server: McpServer, principal: AuthInfo, ligh
     annotations: { readOnlyHint: true },
   }, async ({ light: only, scenes: find, include_scenes }) => {
     try {
-      let list = await lights.list();
+      let list = await lights.read();
       const full = include_scenes === true || String(include_scenes).toLowerCase() === 'true' || only !== undefined;
       if (only !== undefined) {
         const names = Array.isArray(only) ? only : [only];
@@ -288,13 +306,13 @@ export function registerLightsTools(server: McpServer, principal: AuthInfo, ligh
         const sceneText = !all.length ? '' : `, ${all.length} scenes`
           + (full ? ` (${kinds.length ? Object.entries(groups).map(([kind, names]) => `${kind}: ${names.join(', ')}`).join('; ') : all.join(', ')})`
             : find ? ` (with "${find}": ${hits.length ? hits.slice(0, 40).join(', ') : 'none'})` : kinds.length ? ` (kinds: ${kinds.join(', ')})` : '');
-        return `${light.name}: ${describe(light.state, light)}${light.assumed ? ' (last sent; the light does not report its state)' : ''}`
+        return `${light.name}: ${describe(light.state, light)}${light.assumed ? ` (NOT read from the light, only the last command sent. ${light.note ?? 'It does not report its state.'})` : ''}`
           + ` — can: on/off${light.caps.brightness ? ', brightness 1–100' : ''}${light.caps.color ? ', color' : ''}${temp}`
           + `${light.caps.segments ? `, ${light.caps.segments} segments` : ''}${light.caps.speed ? ', scene speed' : ''}${sceneText}`;
       });
       return { content: [{ type: 'text', text: lines.join('\n') }],
         structuredContent: { lights: list.map(light => ({ id: light.id, name: light.name, model: light.model ?? null, state: light.state,
-          assumed: Boolean(light.assumed), segments: light.caps.segments ?? undefined,
+          assumed: Boolean(light.assumed), ...(light.assumed && light.note ? { note: light.note } : {}), segments: light.caps.segments ?? undefined,
           scenes: full ? sceneGroups(light) : undefined })) } };
     } catch (error) { return unavailable(error); }
   });
@@ -339,8 +357,10 @@ export function registerLightsTools(server: McpServer, principal: AuthInfo, ligh
       return { isError: true as const, content: [{ type: 'text' as const, text: 'Name at most 10 lights per call, or "all".' }] };
     }
     try {
-      const results = await lights.set(who, names, { on, brightness, color, temp, scene, speed, segments, gradient, fade_min, identify });
-      return { content: [{ type: 'text', text: results.join('\n') }], structuredContent: { results } };
+      const { results, unconfirmed } = await lights.set(who, names, { on, brightness, color, temp, scene, speed, segments, gradient, fade_min, identify });
+      const note = unconfirmed.length ? `(Sent to ${unconfirmed.join(', ')}, not confirmed: ${unconfirmed.length > 1 ? 'these lights don\'t' : 'this light doesn\'t'} acknowledge a command, `
+        + 'so the state above is what was asked for. If someone says a light looks different, believe them and call lights_list, which reads the light.)' : '';
+      return { content: [{ type: 'text', text: [...results, ...(note ? [note] : [])].join('\n') }], structuredContent: { results, unconfirmed } };
     } catch (error) { return unavailable(error); }
   });
 }

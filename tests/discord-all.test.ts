@@ -226,6 +226,17 @@ test('all-channel archive syncs incrementally from a start date, labels audience
     /counted in their parent: #general 3 messages, #ideas 1 message \(0 in the channel, 1 in 1 thread\), #lounge 1 message/);
   const everything = await chiba.callTool({ name: 'discord_channels', arguments: { active_only: false } });
   assert.match((everything.content as Array<{ text: string }>)[0]!.text, /#admin \[511\] text, private, in 2027: 1 msgs/);
+  // audience "members": a reader with wider access leaves private channels out, and says so when one is named.
+  assert.deepEqual((await read(chiba, { period: 'today', audience: 'members' })).messages.map(item => item.content), memberToday.messages.map(item => item.content));
+  const named = await read(chiba, { period: 'today', audience: 'members', channels: ['admin'] });
+  assert.equal(named.messages.length, 0);
+  assert.match(named.text, /Private or unknown, so it can't be read for this person: admin/);
+  assert.doesNotMatch(JSON.stringify(await chiba.callTool({ name: 'discord_channels', arguments: { active_only: false, audience: 'members' } })), /admin/);
+  assert.match(JSON.stringify(await chiba.callTool({ name: 'discord_channels', arguments: { match: 'admin', audience: 'members' } })), /Private channels are left out/);
+  const hidden = async (name: string, args: Record<string, unknown>) => JSON.stringify(await chiba.callTool({ name, arguments: { ...args, audience: 'members' } }));
+  assert.doesNotMatch(await hidden('discord_search', { query: 'secret' }), /admin secret/);
+  assert.match(await hidden('discord_search', { query: 'secret', channel: 'admin' }), /Private or unknown/);
+  assert.match(await hidden('discord_recent', { channels: ['511'] }), /Private or unknown/);
   // A read-only service in MARS_DISCORD_NO_PRIVATE_SERVICES keeps the 2027 scope minus private channels.
   const house = await connect('fixture-house', true);
   assert.deepEqual((await read(house, { period: 'today' })).messages.map(item => item.content),
@@ -285,4 +296,16 @@ test('all-channel archive syncs incrementally from a start date, labels audience
   assert.deepEqual((found.structuredContent as { messages: Item[] }).messages.map(item => item.content).sort(), ['early today', 'late today']);
   const foundDate = await member.callTool({ name: 'discord_search', arguments: { query: 'today', channel: 'general', since: '2026-12-16' } });
   assert.equal((foundDate.structuredContent as { messages: Item[] }).messages.length, 2);
+
+  // No message has every word: the closest ones, with a note. A word can be who wrote it; plurals match; private posts stay out.
+  const search = async (client: typeof member, query: string) =>
+    (await client.callTool({ name: 'discord_search', arguments: { query } })).structuredContent as { messages: Item[]; note?: string };
+  const byAuthor = await search(member, 'ana forums breezeway');
+  assert.equal(byAuthor.messages[0]!.content, 'forum post today');
+  assert.match(byAuthor.note!, /some of them/);
+  assert.equal((await search(member, 'today')).note, undefined, 'exact matches carry no note');
+  const secret = await search(member, 'lead admin secret comet');
+  assert(secret.messages.length && secret.messages.every(item => !/secret/.test(item.content)), JSON.stringify(secret));
+  assert.deepEqual(await search(member, 'zebra quokka'), { messages: [] });
+  assert.deepEqual(await search(member, 'what about the zebra'), { messages: [] });
 });

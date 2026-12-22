@@ -84,6 +84,38 @@ export function calendarRange(from?: string, to?: string, now = Date.now()): Cal
   return { from: start, to: end };
 }
 
+/** From today (or `from`) to about a year on: the range a word search covers when no end is given. */
+export function calendarSearchRange(from?: string, to?: string, now = Date.now()): CalendarRange | undefined {
+  if (to) return calendarRange(from, to, now);
+  const start = calendarRange(from, undefined, now);
+  return start && { from: start.from, to: start.from + 366 * DAY };
+}
+
+const FILLER = new Set(['a', 'an', 'and', 'at', 'the', 'of', 'on', 'in', 'is', 'to', 'for', 'when', 'what', 'mars', 'calendar', 'event', 'events', 'date', 'dates']);
+const plain = (value: string) => value.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/**
+ * Events matching a caller's words. An event with every word wins; if none has them all, those with the most words
+ * (`partial`). Words match the start of a word either way ("official" finds "(Officially)", "weeks" finds "week").
+ */
+export function matchEvents(events: readonly CalendarEvent[], query: string): { events: CalendarEvent[]; partial: boolean } {
+  const all = plain(query).split(' ').filter(Boolean);
+  const words = all.filter(word => !FILLER.has(word));
+  const wanted = [...new Set(words.length ? words : all)];
+  if (!wanted.length) return { events: [], partial: false };
+  const near = (a: string, b: string) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+  const scored = events.map(event => {
+    const count = (value?: string) => { const have = plain(value ?? '').split(' '); return wanted.filter(word => have.some(item => near(word, item))); };
+    const title = count(event.title);
+    return { event, title: title.length, hits: new Set([...title, ...count(event.location), ...count(event.description)]).size };
+  }).filter(item => item.hits > 0);
+  const full = scored.filter(item => item.hits === wanted.length);
+  if (full.length) return { events: full.map(item => item.event), partial: false };
+  // Partly matching: title words only, so a long description can't match everything.
+  const best = Math.max(0, ...scored.map(item => item.title));
+  return { events: best ? scored.filter(item => item.title === best).map(item => item.event) : [], partial: best > 0 };
+}
+
 export function calendarToday(now = Date.now()): CalendarRange {
   const date = pacificTimestamp(now).slice(0, 10);
   const tomorrow = day(new Date(Date.parse(date) + DAY), true);

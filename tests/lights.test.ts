@@ -51,7 +51,7 @@ test('lights tools list and change Chiba lights for 2027 members and Chiba, by n
   const posts: Array<[string, unknown]> = [];
   const logs: string[] = [];
   let bridgeDown = false;
-  const lightsApi = new Lights({ socketPath: '/unused', perMinute: 8, perCallerPerMinute: 6, clock: () => 0, log: line => logs.push(line),
+  const lightsApi = new Lights({ socketPath: '/unused', perMinute: 8, perCallerPerMinute: 6, settleMs: 0, clock: () => 0, log: line => logs.push(line),
     call: async (method, path, body) => {
       if (bridgeDown) return { status: 502, data: { error: 'the lights app is unreachable' } };
       if (method === 'GET') return { status: 200, data: { lights } };
@@ -80,7 +80,8 @@ test('lights tools list and change Chiba lights for 2027 members and Chiba, by n
   const set = await chiba.callTool({ name: 'lights_set', arguments: { lights: ['kitchen'], color: 'Orange', brightness: 40 } });
   assert(!set.isError, JSON.stringify(set));
   assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:01', { brightness: 40, color: '#ff7f00' }]);
-  assert.equal(text(set), 'Kitchen: on, 40%, color #ff7f00');
+  assert.match(text(set), /^Kitchen: on, 40%, color #ff7f00\n\(Sent to Kitchen, not confirmed: this light doesn't acknowledge a command/);
+  assert.deepEqual((set.structuredContent as { results: string[] }).results, ['Kitchen: on, 40%, color #ff7f00']);
   assert.match(logs.at(-1)!, /^\[mars-mcp\] lights govee:aa:aa:aa:aa:aa:01 brightness,color by service:chiba$/);
 
   await member.callTool({ name: 'lights_set', arguments: { lights: ['Patio'], scene: 'romantic' } });
@@ -89,7 +90,7 @@ test('lights tools list and change Chiba lights for 2027 members and Chiba, by n
   assert.deepEqual(posts.at(-1), ['/lights/govee:aa:aa:aa:aa:aa:02', { temp: 2700 }]);
 
   const all = text(await member.callTool({ name: 'lights_set', arguments: { lights: ['all'], on: false } }));
-  assert.match(all, /^Kitchen: off\nPatio: off\nGallery: failed \(the light didn't answer\)$/);
+  assert.match(all, /^Kitchen: off\nPatio: off\nGallery: failed \(the light didn't answer\)\n\(Sent to Kitchen, Patio, not confirmed/);
 
   const unknown = await member.callTool({ name: 'lights_set', arguments: { lights: ['Garage'], on: true } });
   assert.equal(unknown.isError, true);
@@ -185,7 +186,7 @@ test('lights_set takes the same arguments and words as home-mcp: relative change
   const sun = text(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Patio', scene: 'sun' } }));
   assert.match(sun, /no scene "sun" \(similar: Sunrise, Sunset glow/);
   const both = text(await chiba.callTool({ name: 'lights_set', arguments: { lights: 'all', segments: ['red', 'blue'] } }));
-  assert.match(both, /^Patio: on, 40%, segments #ff0000 #0000ff\nLamp: failed \(Lamp can't colour its segments separately\)$/);
+  assert.match(both, /^Patio: on, 40%, segments #ff0000 #0000ff\nLamp: failed \(Lamp can't colour its segments separately\)\n\(Sent to Patio, not confirmed/);
   await chiba.callTool({ name: 'lights_set', arguments: { light: 'Lamp', identify: true } });
   assert.deepEqual(posts.at(-1)![1], { identify: true });
   assert.match(text(await chiba.callTool({ name: 'lights_set', arguments: { light: 'Lamp', color: 'red', scene: 'fire' } })), /Pick one of/);
@@ -196,4 +197,17 @@ test('lights_set takes the same arguments and words as home-mcp: relative change
   assert.match(listed, /^Lamp: .*scene speed$/m);
   assert.match(text(await chiba.callTool({ name: 'lights_list', arguments: { light: 'patio' } })), /^Patio: .*3 scenes \(Natural: Sunrise, Sunset glow; Cozy: Fireplace\)$/);
   assert.match(text(await chiba.callTool({ name: 'lights_list', arguments: { scenes: 'sun' } })), /with "sun": Sunrise, Sunset glow/);
+});
+
+test('after a command to a Govee light, a read waits until the light speaks for itself; WiZ bulbs confirm at once', async () => {
+  const light = (id: string, kind: string): Light => ({ id: `${kind}:${id}`, name: id, kind, state: { on: true }, caps: { on: true, color: true } });
+  const api = new Lights({ socketPath: '/unused', settleMs: 120, log: () => {},
+    call: async method => ({ status: 200, data: method === 'GET' ? { lights: [light('Strip', 'govee'), light('Bulb', 'wiz')] } : { state: { on: true } } }) });
+  const took = async (work: () => Promise<unknown>) => { const from = Date.now(); await work(); return Date.now() - from; };
+  assert.deepEqual((await api.set('a', ['Bulb'], { on: true })).unconfirmed, []);
+  assert(await took(() => api.read()) < 60);
+  assert.deepEqual((await api.set('a', ['Strip'], { on: true })).unconfirmed, ['Strip']);
+  assert(await took(() => api.set('a', ['Strip'], { on: true })) < 60, 'another change never waits');
+  assert(await took(() => api.read()) >= 100);
+  assert(await took(() => api.read()) < 60, 'only once');
 });
