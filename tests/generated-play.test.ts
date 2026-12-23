@@ -62,11 +62,11 @@ test('only verified static pages are published, always as non-app media', async 
     });
   };
   assert((await run(`../tool-page-generation/${name}.page`)).isError);
-  for (const bad of ['style.css', 'server.php', 'secret.js', 'large.png']) {
+  for (const bad of ['style.css', 'server.php', 'secret.js', 'large.png', 'broken.png', 'mislabeled.jpg']) {
     const target = `${path}/${bad}`;
     if (bad === 'style.css') symlinkSync(`${path}/index.html`, target);
     else if (bad === 'secret.js') linkSync(`${path}/index.html`, target);
-    else writeFileSync(target, 'test');
+    else writeFileSync(target, bad === 'mislabeled.jpg' ? png : 'test');
     if (bad === 'large.png') truncateSync(target, 1024 * 1024);
     assert((await run(`${name}.page`)).isError, bad);
     rmSync(target);

@@ -12,6 +12,15 @@ export const pageSettings = z.strictObject({
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const allowed = /^(?:index\.html|[a-zA-Z0-9_-]+\.(?:css|js|jpg|jpeg|png|webp|gif))$/;
 
+export function imageType(bytes: Buffer, ext: string) {
+  switch (ext) {
+    case 'jpg': case 'jpeg': return bytes.length >= 3 && bytes.readUIntBE(0, 3) === 0xffd8ff && 'image/jpeg';
+    case 'png': return bytes.length >= 8 && bytes.readBigUInt64BE() === 0x89504e470d0a1a0an && 'image/png';
+    case 'webp': return bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP' && 'image/webp';
+    case 'gif': return /^GIF8[79]a$/.test(bytes.toString('latin1', 0, 6)) && 'image/gif';
+  }
+}
+
 // Only called for the guard's opaque, signed filename. Pin each component;
 // neither links nor a swapped parent can redirect an open to a host file.
 export async function publishPage(root: string, name: string, stamp: string, settings: z.infer<typeof pageSettings>) {
@@ -38,7 +47,9 @@ export async function publishPage(root: string, name: string, stamp: string, set
         const bytes = Buffer.allocUnsafe(Number(stat.size));
         left -= bytes.length;
         if ((await handle.read(bytes)).bytesRead !== bytes.length) throw new Error('Short page file');
-        files.set(relative || 'index.html', bytes);
+        const file = relative || 'index.html';
+        if (!/\.(html|css|js)$/.test(file) && !imageType(bytes, file.slice(file.lastIndexOf('.') + 1))) throw new Error('Invalid page image');
+        files.set(file, bytes);
       }
       if ((await handle.stat({ bigint: true })).ctimeNs !== stat.ctimeNs) throw new Error('Page changed');
     } finally { await handle.close(); }

@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { publishPage, type pageSettings } from './generated-page.js';
+import { imageType, publishPage, type pageSettings } from './generated-page.js';
 
 // Only the Discord guard can mint this reference. No path, extension or
 // directory from the caller is passed through to a filesystem operation.
@@ -28,9 +28,7 @@ const refused = (text: string): CallToolResult => ({ isError: true, content: [{ 
 
 function sniff(bytes: Buffer, ext: string) {
   switch (ext) {
-    case 'jpg': case 'jpeg': return bytes.readUIntBE(0, 3) === 0xffd8ff && 'image/jpeg';
-    case 'png': return bytes.readBigUInt64BE() === 0x89504e470d0a1a0an && 'image/png';
-    case 'webp': return bytes.toString('latin1', 0, 4) === 'RIFF' && bytes.toString('latin1', 8, 12) === 'WEBP' && 'image/webp';
+    case 'jpg': case 'jpeg': case 'png': case 'webp': return imageType(bytes, ext);
     case 'mp4': return bytes.toString('latin1', 4, 8) === 'ftyp' && /^(isom|iso[2-9]|mp4[12]|avc1|M4V )$/.test(bytes.toString('latin1', 8, 12)) && 'video/mp4';
     case 'webm': return bytes.readUInt32BE() === 0x1a45dfa3 && bytes.subarray(0, 128).includes('webm') && 'video/webm';
   }
