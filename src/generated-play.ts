@@ -3,10 +3,11 @@ import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { publishPage, type pageSettings } from './generated-page.js';
 
 // Only the Discord guard can mint this reference. No path, extension or
 // directory from the caller is passed through to a filesystem operation.
-const reference = /^generated:(chiba-[a-f0-9]{32}---[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.(jpg|jpeg|png|webp|mp4|webm)):(\d+:\d+:\d+)$/;
+const reference = /^generated:(chiba-[a-f0-9]{32}---[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.(jpg|jpeg|png|webp|mp4|webm|html|page)):(\d+:\d+:\d+)$/;
 const input = z.strictObject({
   node: z.string().min(1).max(200), url: z.string().max(256),
   for_seconds: z.int().positive().optional(), until_time: z.iso.datetime({ offset: true }).optional(),
@@ -35,7 +36,16 @@ function sniff(bytes: Buffer, ext: string) {
   }
 }
 
-async function publish(root: string, file: string, ext: string, stamp: string, invoke: Invoke) {
+async function publish(root: string, file: string, ext: string, stamp: string, invoke: Invoke, pages?: z.infer<typeof pageSettings>) {
+  const provenance = { entryPoint: 'chiba-generated', generationRef: file.slice(file.indexOf('---') + 3, file.lastIndexOf('.')) };
+  if (ext === 'html' || ext === 'page') {
+    if (!pages) throw new Error('Page publishing disabled');
+    const url = await publishPage(root, file, stamp, pages);
+    const web = z.object({ id: z.uuid(), kind: z.literal('web'), appAccess: z.literal(false), url: z.literal(url) });
+    return web.parse(await invoke('create_media', { idempotencyKey: randomUUID(), body: {
+      kind: 'web', title: 'Chiba page', url, appAccess: false, ...provenance,
+    } }));
+  }
   const video = ext === 'mp4' || ext === 'webm';
   const path = `${root}/tool-${video ? 'video' : 'image'}-generation`;
   // Pin the directory as well as the file. Reject a symlink anywhere in the
@@ -57,7 +67,6 @@ async function publish(root: string, file: string, ext: string, stamp: string, i
       const first = await fd.read(buffer, 0, buffer.length, 0);
       const mediaType = first.bytesRead >= 12 && sniff(buffer.subarray(0, first.bytesRead), ext);
       if (!mediaType) throw new Error('Unexpected file format');
-      const provenance = { entryPoint: 'chiba-generated', generationRef: file.slice(file.indexOf('---') + 3, file.lastIndexOf('.')) };
       const job = upload.parse(await invoke('create_upload', { idempotencyKey: randomUUID(),
         body: { name: `chiba.${ext}`, mediaType, length, ...provenance } }));
       const digest = createHash('sha256');
@@ -82,9 +91,9 @@ async function publish(root: string, file: string, ext: string, stamp: string, i
   } finally { await dir.close(); }
 }
 
-export function generatedPlayer(root = '/data/mars/.openclaw/media') {
+export function generatedPlayer(root = '/data/mars/.openclaw/media', pages?: z.infer<typeof pageSettings>) {
   // Parallel screen requests by the same member share exactly one upload.
-  const published = new Map<string, Promise<z.infer<typeof media>>>();
+  const published = new Map<string, Promise<{ id: string }>>();
   return async (subject: string, args: Record<string, unknown>, signal: AbortSignal, delegate: Delegate): Promise<CallToolResult> => {
     const request = input.safeParse(args);
     const match = request.success && reference.exec(request.data.url);
@@ -116,7 +125,7 @@ export function generatedPlayer(root = '/data/mars/.openclaw/media') {
     const key = `${subject}:${url}`;
     let pending = published.get(key);
     if (!pending) {
-      pending = publish(root, match[1]!, match[2]!, match[3]!, invoke);
+      pending = publish(root, match[1]!, match[2]!, match[3]!, invoke, pages);
       published.set(key, pending);
       const clear = () => { if (published.get(key) === pending) published.delete(key); };
       pending.then(() => setTimeout(clear, 10 * 60_000).unref(), clear);

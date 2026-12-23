@@ -92,6 +92,15 @@ and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
 
+For static pages, set `bridge.pages` to a private `directory` ending in
+`/chiba-pages` and an HTTPS `prefix` ending in `/`. Only the publisher
+should have write access. Configure the matching `pageService` and
+`pagePrefix` in Control. Serve only completed digest directories with
+`Content-Security-Policy: sandbox allow-scripts` and `X-Content-Type-Options: nosniff`.
+The host stages a single HTML file or a folder with `index.html` under
+`tool-page-generation` and signs the generated reference, not a user path.
+The limit is 1 MiB and 64 entries, including folders.
+
 For a shared kiosk, set `bridge.kiosk` to `{ "subject": "kiosk:lobby",
 "publicKey": "…" }` with a separate Ed25519 public key. Pin that subject on the
 products' corresponding grants. The host must authenticate the kiosk transport

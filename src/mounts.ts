@@ -9,6 +9,7 @@ import { communityRoles, DiscordMember, fetchGuildMember } from './discord-membe
 import { deliverEditorLink, editorSettings, editorTool, mintTool, prepareTool } from './editor-link.js';
 import { parseExtensionUrl, remoteExtension } from './extension-remote.js';
 import { generatedPlayer } from './generated-play.js';
+import { pageSettings } from './generated-page.js';
 import type { PeopleNames } from './people-names.js';
 
 const kioskId = z.string().regex(/^kiosk:[a-z0-9][a-z0-9-]{0,63}$/);
@@ -16,6 +17,7 @@ const kioskChannelFields = ['name', 'number', 'callsign', 'description', 'first'
 const configSchema = z.strictObject({
   privateKey: z.string(),
   bridge: z.strictObject({ service: z.string().min(1), publicKey: z.string(),
+    pages: pageSettings.optional(),
     kiosk: z.strictObject({ subject: kioskId, publicKey: z.string() }).optional() }).optional(),
   characterBridge: z.strictObject({ service: z.string().min(1), publicKey: z.string() }).optional(),
   editor: editorSettings.optional(),
@@ -124,7 +126,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
     const lab = typeof capability === 'object' && capability.kind === isolatedGenerated ? capability : undefined;
     if (lab && (!fixture || config.databasePath !== ':memory:' || fixture.catalog || fixture.screen ||
         !lab.screens.length || lab.screens.length > 8)) throw new Error();
-    const playGenerated = generatedPlayer(lab?.root);
+    const playGenerated = generatedPlayer(lab?.root, settings.bridge?.pages);
     const fixtureKey = fixture && createPublicKey({ key: Buffer.from(fixture.publicKey, 'base64url'), format: 'der', type: 'spki' });
     if (fixture && (fixture.expiresAt > now() + 480 || fixtureKey?.asymmetricKeyType !== 'ed25519' ||
         fixtureKey.equals(signer) || kioskKey?.equals(fixtureKey) || [...verifiers.values()].some(k => k.equals(fixtureKey)))) throw new Error();
@@ -252,6 +254,10 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
               delete properties.override;
               description = 'Play mediaId or a public HTTPS url on one named screen until cleared. Choose at most one return time. Only playing=true confirms playback.';
               if (chiba || generatedLab) description += ' For the latest image or video generated here for this person within 10 minutes, set url to generated:current.';
+              if (chiba && settings.bridge?.pages) {
+                properties.url = { type: 'string', minLength: 1, maxLength: 1_048_592 };
+                description += ' For a new static page, set url to generated:html: followed by HTML, or generated:files: followed by a JSON object mapping relative filenames to contents, including index.html. Use base64 for images.';
+              }
             }
             return { ...tool, description, inputSchema: { ...tool.inputSchema, properties } };
           });
@@ -267,6 +273,7 @@ export function createMounts(env: NodeJS.ProcessEnv, config: AuthConfig, store: 
           const generated = name === 'cuelight__play' && typeof args.url === 'string' && args.url.startsWith('generated:');
           if (generatedLab && (!generated || !generatedLab.screens.includes(String(args.node)))) return fail('Outside the evaluation grant.');
           if (generated && !chiba && !generatedLab) return fail('Generated playback is unavailable.');
+          if (generatedLab && /\.(html|page):/.test(String(args.url))) return fail('Outside the evaluation grant.');
           const direction = window?.tune && (args.direction === 'guide' ||
             window.tune.steps && (args.direction === 'up' || args.direction === 'down')) ? args.direction : undefined;
           if (window?.tune && (args.node !== window.tune.node ||

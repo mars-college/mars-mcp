@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { generatedPlayer } from '../src/generated-play.js';
@@ -26,6 +26,59 @@ const screens = ['lobby', 'hall'].map((name, index) => ({
   name, id: randomUUID(), desiredGeneration: index + 2, choiceRevision: index * 5,
 }));
 const reply = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data) }] });
+
+test('only verified static pages are published, always as non-app media', async t => {
+  const { root } = file(t);
+  const dir = `${root}/tool-page-generation`, directory = `${root}/chiba-pages`;
+  mkdirSync(dir);
+  mkdirSync(directory);
+  const prefix = 'https://pages.example/screens/';
+  const play = generatedPlayer(root, { directory, prefix });
+  const name = `chiba-${randomUUID().replaceAll('-', '')}---${randomUUID()}`;
+  const path = `${dir}/${name}.page`;
+  mkdirSync(path);
+  const html = '<body>test</body>';
+  writeFileSync(`${path}/index.html`, html);
+  const mediaId = randomUUID();
+  let created = 0;
+  const run = async (file: string) => {
+    const stat = statSync(`${dir}/${file}`, { bigint: true });
+    const url = `generated:${file}:${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+    return play('member', { node: 'hall', url }, t.signal, async (op, args) => {
+      if (op === 'list_nodes') return reply({ items: screens });
+      if (op === 'create_media') {
+        created++;
+        const body = args.body as { url: string };
+        assert.match(body.url.slice(prefix.length), /^[0-9a-f]{64}\/index\.html$/);
+        assert.equal(readFileSync(`${directory}/${body.url.slice(prefix.length)}`, 'utf8'), html);
+        assert.deepEqual(body, { url: body.url, title: 'Chiba page', kind: 'web', appAccess: false,
+          entryPoint: 'chiba-generated', generationRef: name.split('---')[1] });
+        return reply({ id: mediaId, ...body });
+      }
+      assert.equal(op, 'play');
+      assert.equal(args.mediaId, mediaId);
+      assert.equal(args.expectedChoiceRevision, screens[1]!.choiceRevision);
+      return reply({ playing: true });
+    });
+  };
+  assert((await run(`../tool-page-generation/${name}.page`)).isError);
+  for (const bad of ['style.css', 'server.php', 'secret.js', 'large.png']) {
+    const target = `${path}/${bad}`;
+    if (bad === 'style.css') symlinkSync(`${path}/index.html`, target);
+    else if (bad === 'secret.js') linkSync(`${path}/index.html`, target);
+    else writeFileSync(target, 'test');
+    if (bad === 'large.png') truncateSync(target, 1024 * 1024);
+    assert((await run(`${name}.page`)).isError, bad);
+    rmSync(target);
+  }
+  assert.equal(created, 0);
+  assert.deepEqual(readdirSync(directory), []);
+  assert(!(await run(`${name}.page`)).isError);
+  writeFileSync(`${dir}/${name}.html`, html);
+  assert(!(await run(`${name}.html`)).isError);
+  assert.equal(created, 2);
+  assert.equal(readdirSync(directory).length, 1);
+});
 
 for (const video of [false, true]) test(`two overrides share one verified ${video ? 'video' : 'image'} and retain separate return policies`, async t => {
   const { root, bytes, name, reference } = file(t, video);
