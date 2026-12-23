@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, opendir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 
 export const pageSettings = z.strictObject({
   directory: z.string().regex(/^\/(?:[\w-]+\/)*chiba-pages$/),
-  prefix: z.string().regex(/^https:\/\/[a-zA-Z0-9.-]+(:\d+)?\/(?:[\w-]+\/)+$/),
+  prefix: z.string().regex(/^https:\/\/[a-z0-9.-]*[a-z0-9-](:\d+)?\/(?:[\w-]+\/)+$/),
 });
 
 const directoryFlags = constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -62,22 +62,33 @@ export async function publishPage(root: string, name: string, stamp: string, set
     hash.update(`${path}:${bytes.length}:`).update(bytes);
   }
   const digest = hash.digest('hex');
+  const url = `${settings.prefix}${digest}/index.html`;
   const output = await open(settings.directory, directoryFlags);
   try {
     const base = `/proc/self/fd/${output.fd}`;
     if (await realpath(base) !== settings.directory) throw new Error('Unexpected publication root');
+    const destination = `${base}/${digest}`;
+    // POSIX rename can replace an empty directory. Only this publisher writes
+    // here, and concurrent installs always rename a complete, nonempty tree.
+    const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (existing) {
+      if (!existing.isDirectory()) throw new Error('Invalid publication directory');
+      return url;
+    }
     const stage = await mkdtemp(`${base}/.stage-`);
     try {
       for (const [path, bytes] of files) {
         if (path.includes('/')) await mkdir(`${stage}/${dirname(path)}`, { recursive: true, mode: 0o700 });
         await writeFile(`${stage}/${path}`, bytes, { flag: 'wx', mode: 0o600 });
       }
-      try { await rename(stage, `${base}/${digest}`); }
+      try { await rename(stage, destination); }
       catch (error) {
         // Only the publisher writes here. Another request already installed this digest.
         if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
       }
     } finally { await rm(stage, { recursive: true, force: true }); }
   } finally { await output.close(); }
-  return `${settings.prefix}${digest}/index.html`;
+  return url;
 }
