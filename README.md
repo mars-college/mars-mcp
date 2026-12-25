@@ -99,6 +99,29 @@ and exact call, adding `requesterProof` after model generation. The proof is
 single-use and stripped before the upstream request. Keep signing keys outside
 agent workspaces; never enable this for a community extension.
 
+For static pages, set `bridge.pages` to a private `directory` ending in
+`/chiba-pages` and an HTTPS `prefix` ending in `/`. Only the publisher
+should have write access. Configure the matching `pageService` and
+`pagePrefix` in Control. Serve only completed digest directories. Send
+these headers on every response under the page route, including errors and
+partial responses. Replace all three `https://pages.example/screens/` sources
+with the configured HTTPS prefix, including its trailing slash.
+
+```http
+Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https://pages.example/screens/; style-src 'unsafe-inline' https://pages.example/screens/; img-src data: https://pages.example/screens/; base-uri 'none'; form-action 'none'; worker-src 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+```
+
+The sandbox gives the page an opaque origin. It does not by itself block
+network requests. The source directives restrict scripts, styles and images
+to the shared publication prefix (not just one digest), inline scripts and
+styles, and data images. Other subresources and connections are denied.
+
+The host stages a single HTML file or a folder with `index.html` under
+`tool-page-generation` and signs the generated reference, not a user path.
+The limit is 1 MiB and 64 entries, including folders.
+
 For a shared kiosk, set `bridge.kiosk` to `{ "subject": "kiosk:lobby",
 "publicKey": "…" }` with a separate Ed25519 public key. Pin that subject on the
 products' corresponding grants. The host must authenticate the kiosk transport
