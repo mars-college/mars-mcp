@@ -238,14 +238,17 @@ Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volum
 | MCP tool | Arguments |
 |---|---|
 | `files_list` | None; returns names and protected web links |
-| `files_read` | `name` |
+| `files_read` | `name`; returns text and current `version` |
+| `files_search` | `query` (1–128 characters); case-insensitive filename or text match, with heading, excerpt and version |
 | `files_history` | `name`, optional `before` version; newest first |
-| `files_write` | `name`, `text` (create or replace) |
-| `files_append_row` | `name`, `cells` (one string per existing header column) |
-| `files_delete` | `name` (hide from current view, retain history) |
-| `files_restore` | `name`, `version` (copy an older version forward) |
+| `files_write` | `name`, `text`; include `expectedVersion` to replace |
+| `files_append_row` | `name`, `cells` (one string per existing header column), optional `expectedVersion` |
+| `files_delete` | `name`, `expectedVersion` (hide from current view, retain history) |
+| `files_restore` | `name`, `version` to restore, `expectedVersion` (copy an older version forward) |
 
-Read, list and history require the cohort role. Mutations require the `mars-agents` service principal, not a user OAuth token or another cohort service. The trusted gateway adds `discordUserId` from the Discord event for mutations. Files are visible under `mars://files/` in `list_resources` and native MCP resources; both paths enforce the same role.
+Any signed-in cohort member or their agent can edit, delete and restore any shared file, including Official entries. No approval is required. History records the verified Discord ID of the member or agent owner. The `mars-agents` service can also edit, recorded as `service:mars-agents`. Other services with the cohort role have read access only. The same role controls search and `mars://files/` resources.
+
+To replace, delete or restore, pass the latest `version` as `expectedVersion` (use `files_history` after deletion). On conflict, read the latest version and reconcile changes before retrying. Without `expectedVersion`, `files_write` only creates a never-used name and `files_append_row` appends to the latest CSV. Each member and their agents share a limit of 20 successful edits per minute and 200 per day, reset on server restart.
 
 Names are flat: start with a letter or digit, then letters, digits, `_` or `-` (up to 80 characters before `.md` or `.csv`). Files must be UTF-8 text, at most 64 KiB; CSV has at most 1,000 rows and 64 columns. Up to 200 files can be active. Each successful mutation adds an immutable version; preserve the whole directory in backups. Do not edit revision files by hand.
 
