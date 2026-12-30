@@ -2,13 +2,15 @@ import { request as httpRequest } from 'node:http';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import { Bulbs, type BulbOptions } from './light-bulbs.js';
 import { isReadOnly, isServicePrincipal } from './auth-types.js';
 
 /**
  * Chiba building lights through the saturn app's lights bridge: a Unix socket (MARS_LIGHTS_SOCKET) that
  * answers GET /lights and POST /lights/<id> with any of on, brightness, color, temp, scene, speed, segments, gradient,
  * fade_min, identify (the app reads relative words like "+10", "dimmer", "warmer", "toggle" against the light's state
- * and answers 400 with what to send instead). lights_set takes the same arguments and words as home-mcp's lights_set
+ * and answers 400 with what to send instead). MARS_LIGHTS_API enables direct H7039 bulb colours without a fade.
+ * lights_set takes the same arguments and words as home-mcp's lights_set
  * (~/dev/saturn/mcp/server.py; its tests/test_lights_parity.py compares the two). Mars 2027
  * members, organizers and services holding those roles may list and switch the lights; schedules,
  * renaming and discovery stay in the saturn app.
@@ -23,7 +25,7 @@ export interface Light {
 }
 type Call = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<{ status: number; data: unknown }>;
 
-export interface LightsOptions {
+export interface LightsOptions extends BulbOptions {
   socketPath: string;
   /** Changes per minute across everyone (abuse limit only). */
   perMinute?: number;
@@ -40,7 +42,8 @@ export function lightsEnvironment(env: NodeJS.ProcessEnv): LightsOptions | undef
   const socketPath = env.MARS_LIGHTS_SOCKET?.trim();
   if (!socketPath) return;
   if (!socketPath.startsWith('/')) throw new Error('MARS_LIGHTS_SOCKET must be an absolute path');
-  return { socketPath };
+  const api = env.MARS_LIGHTS_API?.trim();
+  return api ? { socketPath, api } : { socketPath };
 }
 
 // The same words as home-mcp's COLORS/TEMPS (mcp/server.py) and the dashboard's (chronicle/lights.py).
@@ -136,6 +139,7 @@ function matchLight(name: string, lights: Light[]): Light | undefined {
 }
 
 export class Lights {
+  readonly bulbs?: Bulbs;
   private readonly call: Call;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
@@ -146,6 +150,7 @@ export class Lights {
   constructor(private readonly options: LightsOptions) {
     this.call = options.call ?? ((method, path, body) => unixCall(options.socketPath, method, path, body));
     this.now = options.clock ?? Date.now;
+    if (options.api) this.bulbs = new Bulbs(options.api, options);
     this.log = options.log ?? (line => console.log(line));
   }
 
@@ -159,6 +164,11 @@ export class Lights {
   }
 
   async list(): Promise<Light[]> {
+    const lights = await this.reported();
+    return this.bulbs ? lights.map(light => this.bulbs!.display(light)) : lights;
+  }
+
+  private async reported(): Promise<Light[]> {
     const { status, data } = await this.call('GET', '/lights');
     if (status !== 200) throw new LightsError(errorText(data) ?? 'The lights are unavailable right now.');
     return (data as { lights: Light[] }).lights;
@@ -173,7 +183,7 @@ export class Lights {
     if ([change.color, change.temp, change.scene, change.segments, change.gradient].filter(value => value !== undefined && value !== '').length > 1) {
       throw new LightsError('Pick one of color, temp, scene, segments or gradient.');
     }
-    const lights = await this.list();
+    const lights = await this.reported();
     const wanted = names.some(name => name.trim().toLowerCase() === 'all') ? lights : names.map(name => matchLight(name, lights));
     const missing = names.filter((_, index) => wanted[index] === undefined && !names.some(name => name.trim().toLowerCase() === 'all'));
     if (missing.length) throw new LightsError(`No light called ${missing.join(', ')}. Lights: ${lights.map(light => light.name).join(', ')}.`);
@@ -184,6 +194,7 @@ export class Lights {
     if (this.changes.length + targets.length > (this.options.perMinute ?? 60) || mine + targets.length > (this.options.perCallerPerMinute ?? 20)) {
       throw new LightsError('Too many light changes in the last minute; try again shortly.');
     }
+    if (this.bulbs) for (const light of targets) this.bulbs.cancel(light.id);
     const results: string[] = [];
     const unconfirmed: string[] = [];
     for (const light of targets) {
@@ -200,14 +211,30 @@ export class Lights {
         request.scene = scene;
       }
       this.changes.push({ at: now, who });
-      const { status, data } = await this.call('POST', `/lights/${encodeURIComponent(light.id)}`, request);
-      if (status !== 200) {
-        results.push(`${light.name}: failed (${errorText(data) ?? `error ${status}`})`);
-        this.log(`[mars-mcp] lights ${light.id} change failed (${status}) for ${who}`);
+      const bulbs = light.model === 'H7039' ? this.bulbs : undefined;
+      const keys = Object.keys(request);
+      let state = light.state;
+      try {
+        const paint = bulbs && await bulbs.prepare(light, change, request);
+        if (!paint || Object.keys(request).length) {
+          const { status, data } = await this.call('POST', `/lights/${encodeURIComponent(light.id)}`, request);
+          if (status !== 200) {
+            results.push(`${light.name}: failed (${errorText(data) ?? `error ${status}`})`);
+            this.log(`[mars-mcp] lights ${light.id} change failed (${status}) for ${who}`);
+            continue;
+          }
+          state = data && typeof data === 'object' && 'state' in data && data.state && typeof data.state === 'object'
+            ? data.state : null;
+        }
+        if (paint) await paint(state);
+        if (bulbs) state = bulbs.display({ ...light, state }).state;
+      } catch (error) {
+        if (!(error instanceof LightsError)) throw error;
+        results.push(`${light.name}: failed (${error.message})`);
         continue;
       }
-      this.log(`[mars-mcp] lights ${light.id} ${Object.keys(request).join(',')} by ${who}`);
-      results.push(`${light.name}: ${describe((data as { state?: LightState }).state ?? null, light)}`);
+      this.log(`[mars-mcp] lights ${light.id} ${keys.join(',')} by ${who}`);
+      results.push(`${light.name}: ${describe(state, light)}`);
       if (light.kind === 'govee') {
         unconfirmed.push(light.name);
         this.echoUntil = this.now() + (this.options.settleMs ?? 3_200);
@@ -319,13 +346,17 @@ export function registerLightsTools(server: McpServer, principal: AuthInfo, ligh
   if (isReadOnly(principal)) return;
   const example = '{"lights":["Patio"],"on":true,"brightness":60,"color":"orange"}';
   const name = z.string().trim().min(1).max(60);
+  const segmentsHelp = lights.bulbs
+    ? 'On string lights one segment is one bulb. Bulb 1 is nearest the plug. {"20":"blue"} keeps other bulbs unchanged. Use {"1-5":"red"} for a range or a list spread end to end'
+    : 'colours along the light: ["red","blue"] or {"1-5":"red"}';
   server.registerTool('lights_set', {
     title: 'Change the Chiba lights',
     description: 'Switch or adjust Chiba building lights: name them (or "all") and give any of: on true/false/"toggle"; brightness 1–100 '
       + 'or "+10"/"-20"/"dimmer"/"a bit brighter"/"max"; color #rrggbb or a name (red, orange, amber, yellow, green, teal, cyan, blue, '
       + 'purple, violet, magenta, pink, white, gold, lime, turquoise, indigo, lavender, coral, crimson, rose); temp kelvin (2000 warm – '
       + '6500 cool), "warm"/"neutral"/"cool" or "warmer"/"cooler"; scene, a scene name from lights_list (part of a name works if it fits '
-      + 'one); segments, colours along a light that has segments (a list spread end to end, or {"1-5":"red","6-15":"blue"}); gradient, '
+      + (lights.bulbs ? `one); segments: ${segmentsHelp}; gradient, `
+        : 'one); segments, colours along a light that has segments (a list spread end to end, or {"1-5":"red","6-15":"blue"}); gradient, ')
       + 'two or more colours blended along it; speed 10–200 or slow/normal/fast (WiZ scenes only); fade_min, change slowly over that many '
       + 'minutes; identify true, two gentle pulses. One of color, temp, scene, segments, gradient per call. '
       + 'People are in these spaces: change them when someone asks, or on a schedule a lead set. '
@@ -340,8 +371,8 @@ export function registerLightsTools(server: McpServer, principal: AuthInfo, ligh
       temp: z.union([z.number(), z.string().trim().min(1).max(30)]).optional().describe('kelvin, "warm", "neutral", "cool", "warmer", "cooler"'),
       scene: z.union([z.string().trim().min(1).max(60), z.number()]).optional(),
       speed: z.union([z.number(), z.string().trim().min(1).max(20)]).optional().describe('10–200 or slow/normal/fast; WiZ scenes'),
-      segments: z.union([z.array(z.string().trim().min(1).max(30)).min(1).max(16), z.record(z.string().max(10), z.string().max(30)),
-        z.string().trim().min(1).max(200)]).optional().describe('colours along the light: ["red","blue"] or {"1-5":"red"}'),
+      segments: z.union([z.array(z.string().trim().min(1).max(30)).min(1).max(lights.bulbs ? 45 : 16), z.record(z.string().max(10), z.string().max(30)),
+        z.string().trim().min(1).max(lights.bulbs ? 405 : 200)]).optional().describe(segmentsHelp),
       gradient: z.union([z.array(z.string().trim().min(1).max(30)).min(2).max(16), z.string().trim().min(1).max(200)]).optional(),
       fade_min: z.union([z.number(), z.string().trim().min(1).max(20)]).optional().describe('minutes to get there slowly'),
       identify: z.union([z.boolean(), z.string().trim().min(1).max(10)]).optional(),
