@@ -136,7 +136,7 @@ test('DCR MCP client refreshes automatically after access expires, without anoth
   assert.match(approvalHtml, /season:2022/);
   assert.equal((await f.browse('/auth/approve', { ...fields(approvalHtml), csrf: 'wrong', decision: 'approve' })).status, 400);
   const result = await f.browse('/auth/approve', { ...fields(approvalHtml), decision: 'approve' });
-  const redirect = new URL(result.headers.get('location')!);
+  const redirect = await clientReturn(result);
   assert.equal(redirect.origin, 'http://127.0.0.1:9876');
   assert.equal(redirect.searchParams.get('state'), 'client-state');
   const tokenRequest = { client_id: client.client_id, grant_type: 'authorization_code', code: redirect.searchParams.get('code')!,
@@ -332,6 +332,52 @@ async function oauthStart(f: BrowserFixture) {
   return { client, verifier, callback };
 }
 
+async function clientReturn(response: Response) {
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('location'), null);
+  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.match(response.headers.get('content-security-policy')!, /form-action 'self';/);
+  const link = /<a class="button" href="([^"]+)">Return to client<\/a>/.exec(await response.text());
+  assert.ok(link);
+  const href = link[1]!.replaceAll('&amp;', '&');
+  assert.ok(response.headers.get('refresh') === `0; url=${href}`);
+  return new URL(href);
+}
+
+for (const decision of ['approve', 'deny']) {
+  test(`OAuth ${decision} returns to the client once and explains a second press`, async t => {
+    const f = await fixture(t);
+    const { callback } = await oauthStart(f);
+    const page = await f.browse(callback.headers.get('location')!);
+    assert.match(page.headers.get('content-security-policy')!, /form-action 'self';/);
+    const form = { ...fields(await page.text()), decision };
+    const redirect = await clientReturn(await f.browse('/auth/approve', form));
+    assert.equal(redirect.origin + redirect.pathname, 'http://127.0.0.1:4567/callback');
+    assert.equal(redirect.searchParams.get('state'), 'cohort-state');
+    assert.equal(redirect.searchParams.has('code'), decision === 'approve');
+    assert.equal(redirect.searchParams.get('error'), decision === 'deny' ? 'access_denied' : null);
+    const replay = await f.browse('/auth/approve', form);
+    assert.equal(replay.status, 400);
+    assert.equal(replay.headers.get('refresh'), null);
+    assert.match(await replay.text(), /start again/);
+  });
+}
+
+test('an expired approval cannot return a code', async t => {
+  const f = await fixture(t);
+  const { callback } = await oauthStart(f);
+  const page = await f.browse(callback.headers.get('location')!);
+  const form = { ...fields(await page.text()), decision: 'approve' };
+  const later = Date.now() + 601_000;
+  t.mock.method(Date, 'now', () => later);
+  const expired = await f.browse('/auth/approve', form);
+  assert.equal(expired.status, 403);
+  assert.equal(expired.headers.get('refresh'), null);
+  assert.equal(expired.headers.get('location'), null);
+  assert.match(await expired.text(), /start again/);
+});
+
 test('members without the Mars 2027 role get a clear refusal for OAuth, device and web sign-in', async t => {
   const cohort = { has: false };
   const f = await fixture(t, true, ['22', '77'], {}, cohort);
@@ -368,7 +414,7 @@ test('refresh stops renewing once the member loses the Mars 2027 role', async t 
   assert.equal(callback.status, 303);
   const approval = await f.browse(callback.headers.get('location')!);
   const approved = await f.browse('/auth/approve', { ...fields(await approval.text()), decision: 'approve' });
-  const code = new URL(approved.headers.get('location')!).searchParams.get('code')!;
+  const code = (await clientReturn(approved)).searchParams.get('code')!;
   const tokens = await (await f.browse('/token', { client_id: client.client_id, grant_type: 'authorization_code', code,
     code_verifier: verifier, redirect_uri: 'http://127.0.0.1:4567/callback', resource: f.config.resource })).json() as OAuthTokens;
   const refresh = (token: string) => f.browse('/token', { client_id: client.client_id, grant_type: 'refresh_token',

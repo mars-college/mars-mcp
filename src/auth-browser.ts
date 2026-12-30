@@ -65,10 +65,21 @@ function cohortRefusal(res: Response, flow: LoginFlow): void {
   htmlPage(res, 'Mars 2027 members only', `<p>Mars MCP is for <strong>Mars College 2027</strong> participants and organizers. Your Discord account is in the Mars server, but it does not have the Mars 2027 role.</p><p>If you are joining Mars 2027, ask an organizer to give you the role in Discord, then sign in again.</p>${next}`, 403);
 }
 
+// A 303 keeps the client's entire redirect chain subject to the consent form's
+// form-action policy. Finish the POST here and navigate from the new document.
+function returnToClient(res: Response, title: string, redirect: string): void {
+  res.set('Refresh', `0; url=${redirect}`);
+  htmlPage(res, title, `<p><a class="button" href="${escapeHtml(redirect)}">Return to client</a></p>`);
+}
+
+function restartApproval(res: Response, status: number): void {
+  htmlPage(res, 'Request no longer valid', '<p>Return to your client and start again.</p>', status);
+}
+
 function deny(res: Response, flow: LoginFlow): void {
   const redirect = deniedRedirect(flow);
   if (redirect) {
-    res.redirect(303, redirect);
+    returnToClient(res, 'Authorization denied', redirect);
   } else {
     htmlPage(res, 'Authorization denied', '<p>No agent access was granted. Return to your client to start again.</p>', 403);
   }
@@ -250,19 +261,19 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
   router.get('/approve', (req, res) => {
     const id = typeof req.query.flow === 'string' ? req.query.flow : '';
     const flow = boundFlow(store, req, id);
-    if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) { res.status(403).json({ error: 'access_denied' }); return; }
+    if (!flow || flow.status !== 'approval' || flow.principal?.guildId !== config.discordGuildId) { restartApproval(res, 403); return; }
     const ttl = flow.kind === 'oauth' ? config.refreshTtl ?? DEFAULT_REFRESH_TTL : config.sessionTtl;
     const days = ttl / 86400;
     const duration = Number.isInteger(days) ? `${days} ${days === 1 ? 'day' : 'days'}` : `${ttl} seconds`;
     const expiry = flow.kind === 'oauth' ? `This client can renew access without another login for ${duration}.`
       : `This session lasts at most ${duration} from the membership check.`;
-    htmlPage(res, 'Approve Mars access', `<dl>${requestRows(flow)}<div><dt>Discord account</dt><dd>${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</dd></div><div><dt>Community roles</dt><dd>${flow.principal.roles.map(escapeHtml).join(', ')}</dd></div></dl><p>Permission: read Mars resources allowed by your roles. ${expiry}</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button class="primary" name="decision" value="approve">Approve</button><button class="secondary" name="decision" value="deny">Deny</button></form>`, 200, flow.redirectUri);
+    htmlPage(res, 'Approve Mars access', `<dl>${requestRows(flow)}<div><dt>Discord account</dt><dd>${escapeHtml(flow.principal.username)} (${escapeHtml(flow.principal.subject)})</dd></div><div><dt>Community roles</dt><dd>${flow.principal.roles.map(escapeHtml).join(', ')}</dd></div></dl><p>Permission: read Mars resources allowed by your roles. ${expiry}</p><p>Approve only a request you initiated.</p><form method="post" action="/auth/approve"><input type="hidden" name="flow" value="${id}"><input type="hidden" name="csrf" value="${hash(`${cookie(req)}:${id}:approve`)}"><button class="primary" name="decision" value="approve">Approve</button><button class="secondary" name="decision" value="deny">Deny</button></form>`);
   });
 
   router.post('/approve', authRateLimit(store, 'approve', 20), (req, res) => {
     const id: unknown = req.body.flow;
     if (typeof id !== 'string' || !validCsrf(req, id, 'approve') || !['approve', 'deny'].includes(req.body.decision)) {
-      res.status(400).json({ error: 'invalid_request' }); return;
+      restartApproval(res, 400); return;
     }
     const result = store.transaction(() => {
       const flow = boundFlow(store, req, id);
@@ -280,14 +291,14 @@ export function browserAuthRouter(store: AuthStore, config: AuthConfig, fetchDis
       flow.status = 'consumed'; store.put('flow', id, flow, flow.expiresAt);
       return { flow, code };
     });
-    if (!result) { res.status(403).json({ error: 'access_denied' }); return; }
+    if (!result) { restartApproval(res, 403); return; }
     res.clearCookie(COOKIE, { path: '/auth', httpOnly: true, secure: config.issuer.startsWith('https:'), sameSite: 'lax' });
     if (result.flow.status === 'denied') { deny(res, result.flow); return; }
     if (result.code) {
       const redirect = new URL(result.flow.redirectUri!);
       redirect.searchParams.set('code', result.code);
       if (result.flow.state !== undefined) redirect.searchParams.set('state', result.flow.state);
-      res.redirect(303, redirect.href);
+      returnToClient(res, 'Access approved', redirect.href);
     } else {
       htmlPage(res, 'Agent authorized', '<p>You may close this window and return to your agent. The credential is delivered privately to the initiating helper.</p>');
     }

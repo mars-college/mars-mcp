@@ -92,8 +92,11 @@ try {
     assert.equal(callback.status, 303);
     const consent = await browse(callback.headers.get('location'));
     const approved = await browse('/auth/approve', { ...fields(await consent.text()), decision: 'approve' });
-    assert.equal(approved.status, 303);
-    const returned = new URL(approved.headers.get('location'));
+    assert.equal(approved.status, 200);
+    const link = /href="([^"]+)"/.exec(await approved.text());
+    assert.ok(link);
+    const returned = new URL(link[1].replaceAll('&amp;', '&'));
+    assert.ok(approved.headers.get('refresh') === `0; url=${returned.href}`);
     assert.equal(returned.searchParams.get('state'), 'isolated-smoke');
     const exchanged = await browse('/token', { client_id: client.client_id, grant_type: 'authorization_code',
       code: returned.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirectUri, resource: config.resource });
