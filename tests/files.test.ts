@@ -16,6 +16,7 @@ import { parseSharedCsv, SharedFiles } from '../src/shared-files.js';
 const cohort = 'field-term';
 const writer = 'synthetic-files-writer';
 const reader = 'synthetic-files-reader';
+const excluded = 'synthetic-files-excluded';
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
 
 test('shared files survive restart, reject invalid paths and preserve previous CSV bytes', t => {
@@ -58,7 +59,8 @@ test('cohort members and their agents share versioned files through authenticate
   const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: ':memory:',
     discordClientId: '1', discordClientSecret: 'secret', discordGuildId: '3', sessionTtl: 900, roleMap: { '55': cohort }, requiredRoles: ['27'],
     servicePrincipals: [{ name: 'mars-agents', tokenSha256: digest(writer), roles: [cohort] },
-      { name: 'reader', tokenSha256: digest(reader), roles: [cohort] }] };
+      { name: 'reader', tokenSha256: digest(reader), roles: [cohort] },
+      { name: 'excluded', tokenSha256: digest(excluded), roles: [cohort] }] };
   // '27' stands in for the Mars 2027 Discord role that MCP sign-in requires.
   let membership: string[] | null = ['27', '55'];
   const fetchDiscord: typeof fetch = async input => {
@@ -70,7 +72,7 @@ test('cohort members and their agents share versioned files through authenticate
     return membership ? Response.json({ roles: membership }) : new Response(null, { status: 404 });
   };
   config.discordBotToken = 'fixture-bot';
-  const { app, store, provider } = createApp(config, { filesPath: join(dir, 'files'), cohortRole: cohort, fetchDiscord });
+  const { app, store, provider } = createApp(config, { filesPath: join(dir, 'files'), cohortRole: cohort, filesExcludedServices: ['excluded'], fetchDiscord });
   server.on('request', app);
   t.after(async () => { await once(server.close(), 'close'); store.close(); rmSync(dir, { recursive: true }); });
   async function connect(token: string) {
@@ -129,6 +131,12 @@ test('cohort members and their agents share versioned files through authenticate
   assert.equal((await visitor.callTool({ name: 'files_read', arguments: { name: 'welcome.md' } })).isError, true);
   assert.deepEqual((await visitor.listResources()).resources, []);
   await assert.rejects(visitor.readResource({ uri }), /Resource not found/);
+  const heldOut = await connect(excluded);
+  for (const [name, args] of [['files_list', {}], ['files_read', { name: 'welcome.md' }], ['files_search', { query: 'water' }]] as const) {
+    assert.equal((await heldOut.callTool({ name, arguments: args })).isError, true, name);
+  }
+  assert.deepEqual((await heldOut.listResources()).resources, []);
+  await assert.rejects(heldOut.readResource({ uri }), /Resource not found/);
 
   const browse = (path: string, cookie?: string) => fetch(origin + path, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
   async function login(returnPath: string) {

@@ -46,7 +46,7 @@ const SERVICE = 'mars-mcp';
 const SCOPES = ['mars.read'];
 
 export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & {
-  fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
+  fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string; filesExcludedServices?: readonly string[];
   discordArchive?: DiscordArchive;
   peopleNamesEnv?: NodeJS.ProcessEnv;
   fetchCalendarWrite?: typeof fetch;
@@ -62,7 +62,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     for (const resource of catalog) resource.calendar?.invalidate();
   }, options.fetchCalendarWrite);
   const peopleNames = createPeopleNames(options.peopleNamesEnv ?? {});
-  const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
+  const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer,
+    new Set(options.filesExcludedServices?.map(name => `service:${name}`))) : undefined;
   const avatars = options.avatarDir ? characterAvatars(options.avatarDir, config.issuer) : undefined;
   if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
     throw new Error('The mars://files/ resource namespace is reserved for shared files');

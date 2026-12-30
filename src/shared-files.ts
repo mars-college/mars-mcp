@@ -21,6 +21,9 @@ export function hasFilesRole(auth: AuthInfo, role: string): boolean {
   const roles: unknown = auth.extra?.roles;
   return Array.isArray(roles) && roles.includes(role);
 }
+export function canReadFiles(auth: AuthInfo, files: SharedFiles): boolean {
+  return hasFilesRole(auth, files.role) && !files.excluded.has(String(auth.extra?.subject));
+}
 
 export function parseSharedCsv(text: string): string[][] {
   let rows: string[][];
@@ -47,7 +50,8 @@ export class SharedFiles {
   readonly #versions = new Map<string, string[]>();
   readonly #edits = new Map<string, number[]>();
 
-  constructor(path: string, readonly role: string, readonly issuer: string) {
+  /** `excluded` holds service subjects (`service:<name>`) that have the role but may not use shared files. */
+  constructor(path: string, readonly role: string, readonly issuer: string, readonly excluded: ReadonlySet<string> = new Set()) {
     this.#root = resolve(path);
     mkdirSync(this.#root, { recursive: true, mode: 0o700 });
     this.#checkDirectory(this.#root);
@@ -236,7 +240,7 @@ export class SharedFiles {
 }
 
 export function registerFileTools(server: McpServer, auth: AuthInfo, files: SharedFiles): void {
-  const read = hasFilesRole(auth, files.role);
+  const read = canReadFiles(auth, files);
   const service = auth.extra?.subject === WRITER;
   const member = read && auth.extra?.serviceName === undefined
     ? DiscordUser.safeParse(auth.extra?.ownerId ?? auth.extra?.subject).data : undefined;

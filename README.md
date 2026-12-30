@@ -233,7 +233,7 @@ Discord ID, mode, avatar and the role mention used to address each character.
 
 ## Shared cohort files
 
-Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volume, outside the checkout. Run one MCP process per directory. `MARS_FILES_ROLE` defaults to `mars-2027`; map its Discord ID to that name in `DISCORD_ROLE_MAP`. Members with that role can sign in at `/files` to read Markdown and CSV or download the original. Raw Markdown HTML and images are not rendered. Sessions are HttpOnly, SameSite=Lax and Secure on HTTPS; the role snapshot expires at the same `AUTH_SESSION_TTL` as MCP access. Switching Discord guilds invalidates prior authorization.
+Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volume, outside the checkout. Run one MCP process per directory. `MARS_FILES_ROLE` defaults to `mars-2027`; map its Discord ID to that name in `DISCORD_ROLE_MAP`. `MARS_FILES_EXCLUDED_SERVICES` lists service principals, by name, that hold the role but may not use shared files. Members with that role can sign in at `/files` to read Markdown and CSV or download the original. Raw Markdown HTML and images are not rendered. Sessions are HttpOnly, SameSite=Lax and Secure on HTTPS; the role snapshot expires at the same `AUTH_SESSION_TTL` as MCP access. Switching Discord guilds invalidates prior authorization.
 
 | MCP tool | Arguments |
 |---|---|

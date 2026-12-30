@@ -7,7 +7,7 @@ import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { ErrorCode, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema,
   McpError, ReadResourceRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createGoogleDrive, GoogleSource, type GoogleDrive } from './google-drive.js';
-import { hasFilesRole, type SharedFiles } from './shared-files.js';
+import { canReadFiles, type SharedFiles } from './shared-files.js';
 import { calendarRange, calendarSearchRange, matchEvents, calendarToday, createCalendar, type Calendar, type CalendarRange } from './calendar.js';
 import { DISCORD_DIGEST_URI, type DiscordDigest } from './discord-digest.js';
 
@@ -121,7 +121,7 @@ export function registerMarsResources(server: McpServer, principal: AuthInfo, ca
   // Fresh server per authenticated request: no cross-principal mutable catalog.
   // Empty or missing role claims fail closed. Discovery and reads share one set.
   const visible = catalog.filter(resource => resource.allowRoles.some(role => roles.includes(role)));
-  const shared = files && hasFilesRole(principal, files.role) ? files : undefined;
+  const shared = files && canReadFiles(principal, files) ? files : undefined;
   const catalogMetadata = visible.map(resource => resource.metadata);
   const digestEntries = async (): Promise<Array<Pick<MarsResource, 'metadata' | 'read'>>> => (await digest?.view(principal) ?? []).map(entry => ({
     metadata: { uri: entry.uri, name: entry.channel ? `#${entry.name}` : entry.name,
