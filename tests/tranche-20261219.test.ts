@@ -142,7 +142,7 @@ test('home mount, Chiba tool ceiling, read-only saturn-agent reader, and toleran
   }
 
   // Chiba (the bridge service) sees the home tools in its ceiling, never an unlisted or organizer tool.
-  assert.equal(homeTools.length, 26);
+  assert.equal(homeTools.length, 27);
   const chibaNames = await names(chibaToken);
   for (const name of ['home__lights_set', 'home__light_schedule_add', 'home__weather', 'cable__tune', 'cable__channel_create']) assert(chibaNames.includes(name), name);
   assert(!chibaNames.includes('home__not_for_chiba'));

@@ -56,13 +56,15 @@ const catalogFixture = ['cable__channels', 'cuelight__list_nodes'];
 const homeSelf = 'agent:chiba';   // the delegation subject when Chiba acts for itself (home-mcp accepts it)
 export const homeTools = ['lights_list', 'lights_set', 'light_schedule', 'light_schedule_add', 'light_schedule_remove',
   'weather', 'home_now', 'events', 'days', 'digest', 'search', 'timeline', 'recall', 'similar', 'power', 'air',
-  'power_watch', 'power_alert_rule', 'power_switch', 'campus', 'campus_view', 'campus_edit',
+  'power_watch', 'power_alert_rule', 'power_switch', 'power_bank_setting', 'campus', 'campus_view', 'campus_edit',
   'camera_look', 'event', 'look_back', 'evidence_save'].map(name => `home__${name}`);
 // Camera pictures (gene, 21 Dec 2026: "Allow pictures" for Chiba): a live still, an event's key frame, frames from the
 // recording, a still or clip saved into Chiba's workspace. Chiba only: members' own agents (OAuth) keep captions.
 // power_switch (gene, 28 Dec 2026): a battery bank's AC or DC output, through Chiba only; home-mcp lets through only
 // gene, Freeman and jmill, by the verified Discord sender, never a job or the kiosk (agent:chiba).
-export const chibaOnlyHomeTools = new Set(['home__camera_look', 'home__event', 'home__look_back', 'home__evidence_save', 'home__power_switch']);
+// power_bank_setting (gene, 31 Dec 2026): a bank's other settings (e.g. AC charging speed), same three people.
+export const chibaOnlyHomeTools = new Set(['home__camera_look', 'home__event', 'home__look_back', 'home__evidence_save', 'home__power_switch',
+  'home__power_bank_setting']);
 // A mounted call gets 30 s; home-mcp's campus pictures and what-if edits get 75 s (a CPU render, which home-mcp
 // waits for up to 50 s before it hands back a job id to ask again with); a saved clip (cut, re-encoded, installed) 75 s.
 const slowHomeTools = new Set(['home__campus_view', 'home__campus_edit', 'home__evidence_save']);
