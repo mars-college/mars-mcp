@@ -141,6 +141,9 @@ test('compact discovery shares full role checks and only attributes published ex
   assert(!names((await search('extension_review')).matches).includes('extension_review'));
   assert.equal((await search('extension_review', f.organizer)).matches[0].name, 'extension_review');
   assert.match((await search('zzzzzzz')).suggestion, /browse_community_tools/);
+  const browse = (await search('who made this tool')).matches[0];
+  assert.equal(browse.name, 'browse_community_tools');
+  assert.deepEqual((await call(browse.run, { name: browse.name })).structuredContent.extensions, []);
   await call('extension_submit', f.submission);
   await f.extensions.cycle();
   const pending = (await call('extensions_list')).structuredContent.extensions[0];

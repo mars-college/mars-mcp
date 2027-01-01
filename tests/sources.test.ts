@@ -37,12 +37,12 @@ async function runningMcp(t: TestContext, options: Parameters<typeof createApp>[
   await once(server, 'listening');
   const address = server.address();
   assert(address && typeof address !== 'string');
-  return async (subject: string, service = false, roles = ['member']) => {
+  return async (subject: string, service = false, roles = ['member'], query = '') => {
     const token = service ? subject : provider.issueAccess('fixture-client', {
       subject, guildId: GUILD, username: 'fixture-user', roles, membershipAt: now(),
     }).access_token;
     const client = new Client({ name: 'fixture', version: '1.0.0' });
-    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp`), {
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${address.port}/mcp${query}`), {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
     }));
     t.after(() => client.close());
@@ -334,6 +334,13 @@ test('calendar writes validate input, follow the Apps Script response as GET, an
   assert(unknown.isError);
   assert(!JSON.stringify(unknown).includes(redirect));
   assert.equal(responseReads, 4);
+  redirect = body;
+  const member = await connect(requester.requester_discord_id, false, ['member', 'mars-2027'], '?tools=compact');
+  const wrapped = await member.callTool({ name: 'run_mars_action', arguments: {
+    name: create, arguments: { requester_name: requester.requester_name, event },
+  } });
+  assert.deepEqual(wrapped.structuredContent, success);
+  assert.deepEqual(posted.at(-1), posted[0]);
 
   const unconfigured = await (await runningMcp(t, {}))('fixture-cohort', true);
   assert.match(JSON.stringify(await unconfigured.callTool({ name: create, arguments: args })), /Calendar writes are not configured/);
