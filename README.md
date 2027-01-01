@@ -60,6 +60,12 @@ An entry without `expiresAt` still works but never expires, and startup logs a w
 (also 14 days before an expiry, and once a token has lapsed). Remove an entry and restart to revoke it. It grants no Discord user identity and cannot call the
 puppetmaster tools. Never use a Discord OAuth token as a permanent service token.
 
+A service holding the role `read-only` gets no write tools: no calendar writes, `lights_set`, `drive_write`
+or file writes. Add `drive-reader` to let it use `drive_list` and `drive_read`. List it in
+`MARS_DISCORD_NO_PRIVATE_SERVICES` so it never reads private channels, and give it a `readers` entry in
+`MARS_MCP_MOUNTS` if it should see Cable and Cuelight. On saturn, gene's house agent `saturn-agent` is set up this way
+(roles `member`, `mars-2027`, `read-only`, `drive-reader`).
+
 #### Rotating service credentials
 
 Rotate each static service token at least every six months, and immediately if it may have leaked.
@@ -79,7 +85,8 @@ Rotate each static service token at least every six months, and immediately if i
 
 `MARS_MCP_MOUNTS` is optional private JSON, separate from community extensions.
 It contains `privateKey` (base64url Ed25519 PKCS#8) and `upstreams`: one entry
-per `prefix` (`cable` or `cuelight`) with `url`, `bearer` and optional `caFile`.
+per `prefix` (`cable`, `cuelight` or `home`, at most three) with `url`, `bearer` and optional `caFile`.
+`home` is a site's home-mcp (lights, light schedules, weather, events), for example `http://127.0.0.1:4411/mcp`.
 Use loopback or public HTTPS. Pin the matching public key on the product server
 with the Mars issuer and exact audience URL. Members and organizers discover
 tools as `prefix__tool`. Each member call checks current Discord membership; the product
@@ -125,11 +132,16 @@ to TV. They cannot start an override. The upstream must also set
 `_meta["mcp/kiosk"]` to `true`. Across both products a kiosk can make 20 calls
 in any 60 seconds, including reads. Calls are recorded under its subject.
 
-By default, the interaction host can call nine Cable tools (`channels`,
-`channel_create`, `channel_update`, `channel_retire`, `channel_delete`,
-`lineup_add`, `lineup_reorder`, `tune`, `now_playing`) and four Cuelight tools
-(`list_nodes`, `play`, `clear_override`, `now_playing`).
-Other MCP clients see tools allowed by their role and the upstream grant.
+The interaction host (Chiba) can discover and call every useful member-level Cable and Cuelight tool (`chibaTools` in `src/mounts.ts`: 11 until 19 Dec 2026, 59 since: channel, lineup, booking, program, picker and per-screen guide tools; node status, assignment, library, import, playlists, compositions and placements, screen preferences, profiles) plus the home tools listed there. Organizer-only tools never reach a service; uploads, byte reads, software, releases and audit stay out.
+
+`readers` lists read-mostly service principals: `[{ "service": "saturn-agent", "actsAs": "<Discord ID>",
+"screens": true }]`. A reader sends no `requesterProof`: its bearer is the credential. Every call acts as the
+`actsAs` member, whose current membership is checked each time, and always with the `member` role, never
+`organizer`. The upstream sees `via: "service:<name>"`. A reader can list `cuelight__list_nodes`,
+`cable__channels` and `cable__now_playing`; with `"screens": true` also `cuelight__play` and `cable__tune`. It never
+sees `home__*` or any Cable write. A reader name can't also be a bridge.
+Other MCP clients see every tool their role and the upstream grant allow.
+The interaction host can also check `cuelight__now_playing` and return a screen to TV with `cuelight__clear_override`.
 Mount only versions that mark each tool with `_meta["mcp/role"]` set to
 `member` or `organizer`. Unclassified tools are unavailable.
 `cuelight_nodes` and `cuelight_play` were removed on 2026-12-16, without aliases.
@@ -184,6 +196,21 @@ return policy and base. Use
 `playing: false` means playback is unconfirmed. Allow
 up to 250 seconds for imports, playback and Cable lineup URL additions.
 
+Long calls are jobs (20 Dec 2026). `cuelight__play`, `cuelight__import_media`
+and `cable__lineup_add` with `webUrl` wait at most `MARS_MCP_JOB_WAIT_MS`
+(40 s). If the remote call is not done by then the answer is
+`{job: "mj-<16 hex>", status: "working", shows, say}` and the call keeps
+running inside mars-mcp (ceiling `MARS_MCP_JOB_CEILING_MS`, 30 min). Calling
+the same tool with only `{"job": id}` answers at once from the auth store
+(kind `mount-job`, kept 2 days): the pending shape; when done
+`{job, status: "done", ok: true, result}` followed by the original answer; or
+`{job, status: "failed", error}`. Only the caller that started a job can read
+it, and a check needs no requester proof (it starts nothing). A job cut off
+by a mars-mcp restart reads `failed` with `interrupted: true`. An identical
+request while one runs joins it, and one within 60 s of it finishing gets the
+same answer, so a retry cannot play or import twice. Evaluation windows keep
+the old 250 s wait. Test: `tests/mount-jobs.test.ts`.
+
 Character tools require the `mars-2027` role and an authenticated user.
 
 Set `MARS_GATEWAY_URL` to the private gateway origin and `MARS_GATEWAY_TOKEN`
@@ -206,19 +233,22 @@ Discord ID, mode, avatar and the role mention used to address each character.
 
 ## Shared cohort files
 
-Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volume, outside the checkout. Run one MCP process per directory. `MARS_FILES_ROLE` defaults to `mars-2027`; map its Discord ID to that name in `DISCORD_ROLE_MAP`. Members with that role can sign in at `/files` to read Markdown and CSV or download the original. Raw Markdown HTML and images are not rendered. Sessions are HttpOnly, SameSite=Lax and Secure on HTTPS; the role snapshot expires at the same `AUTH_SESSION_TTL` as MCP access. Switching Discord guilds invalidates prior authorization.
+Set `MARS_FILES_PATH` to a dedicated mode-`0700` directory on a persistent volume, outside the checkout. Run one MCP process per directory. `MARS_FILES_ROLE` defaults to `mars-2027`; map its Discord ID to that name in `DISCORD_ROLE_MAP`. `MARS_FILES_EXCLUDED_SERVICES` lists service principals, by name, that hold the role but may not use shared files. Members with that role can sign in at `/files` to read Markdown and CSV or download the original. Raw Markdown HTML and images are not rendered. Sessions are HttpOnly, SameSite=Lax and Secure on HTTPS; the role snapshot expires at the same `AUTH_SESSION_TTL` as MCP access. Switching Discord guilds invalidates prior authorization.
 
 | MCP tool | Arguments |
 |---|---|
 | `files_list` | None; returns names and protected web links |
-| `files_read` | `name` |
+| `files_read` | `name`; returns text and current `version` |
+| `files_search` | `query` (1–128 characters); case-insensitive filename or text match, with heading, excerpt and version |
 | `files_history` | `name`, optional `before` version; newest first |
-| `files_write` | `name`, `text` (create or replace) |
-| `files_append_row` | `name`, `cells` (one string per existing header column) |
-| `files_delete` | `name` (hide from current view, retain history) |
-| `files_restore` | `name`, `version` (copy an older version forward) |
+| `files_write` | `name`, `text`; include `expectedVersion` to replace |
+| `files_append_row` | `name`, `cells` (one string per existing header column), optional `expectedVersion` |
+| `files_delete` | `name`, `expectedVersion` (hide from current view, retain history) |
+| `files_restore` | `name`, `version` to restore, `expectedVersion` (copy an older version forward) |
 
-Read, list and history require the cohort role. Mutations require the `mars-agents` service principal, not a user OAuth token or another cohort service. The trusted gateway adds `discordUserId` from the Discord event for mutations. Files are visible under `mars://files/` in `list_resources` and native MCP resources; both paths enforce the same role.
+Any signed-in cohort member or their agent can edit, delete and restore any shared file, including Official entries. No approval is required. History records the verified Discord ID of the member or agent owner. The `mars-agents` service can also edit, recorded as `service:mars-agents`. Other services with the cohort role have read access only. The same role controls search and `mars://files/` resources.
+
+To replace, delete or restore, pass the latest `version` as `expectedVersion` (use `files_history` after deletion). On conflict, read the latest version and reconcile changes before retrying. Without `expectedVersion`, `files_write` only creates a never-used name and `files_append_row` appends to the latest CSV. Each member and their agents share a limit of 20 successful edits per minute and 200 per day, reset on server restart.
 
 Names are flat: start with a letter or digit, then letters, digits, `_` or `-` (up to 80 characters before `.md` or `.csv`). Files must be UTF-8 text, at most 64 KiB; CSV has at most 1,000 rows and 64 columns. Up to 200 files can be active. Each successful mutation adds an immutable version; preserve the whole directory in backups. Do not edit revision files by hand.
 
@@ -316,7 +346,7 @@ Reads use the Google Drive API at request time: Sheets export the first tab as C
 
 Set `MARS_DOCS_PUBLISH_FOLDER_ID` to one private folder in a Google **Shared drive** and configure `MARS_GOOGLE_SERVICE_ACCOUNT_JSON`. Give the service account Editor rights on that folder only, and allow individual files to be shared by link. The folder tools use a `drive` token because the existing folder was not selected through Drive Picker. They never accept arbitrary Drive IDs or follow shortcuts; the separate resource catalog uses `drive.readonly`.
 
-Organizers, their organizer-authorized member agents, and the `openclaw` service principal can use three tools:
+Organizers, their organizer-authorized member agents, and the `openclaw` service principal can use three tools (a `read-only` service holding `drive-reader` gets only `drive_list` and `drive_read`):
 
 - `drive_list` (`{}`) lists direct children by Drive title with kind, link, and modification time.
 - `drive_read` (`{"name":"Schedule"}`) exports Docs as Markdown or a Sheet's first tab as CSV. Exports over 64 KiB are rejected rather than returned incomplete.
@@ -343,7 +373,7 @@ Add a calendar entry to the private catalog's `resources` array:
 }
 ```
 
-`calendar_today` lists today's events. `calendar_events {from,to}` accepts `YYYY-MM-DD` Pacific dates or ISO timestamps with offsets, up to one year apart. It returns events that overlap the range, including the start boundary but not the end. Each tool returns `calendars`, grouped by resource URI and name, with up to 500 occurrences per calendar and a `truncated` flag. Timed events have Pacific UTC offsets; all-day events return dates and an exclusive end date. Reading the resource URI returns today's events for that calendar, not the raw ICS feed.
+`calendar_today` lists today's events. `calendar_events {from,to}` accepts `YYYY-MM-DD` Pacific dates or ISO timestamps with offsets, up to one year apart, and `query` (words from the event; searches a year ahead when no range is given, says so in `search` when only some words match or none do; 21 Dec). A range result names the next events past its end in `after_this_range`. It returns events that overlap the range, including the start boundary but not the end. Each tool returns `calendars`, grouped by resource URI and name, with up to 500 occurrences per calendar and a `truncated` flag. Timed events have Pacific UTC offsets; all-day events return dates and an exclusive end date. Every event also has `all_day` and `when` (its days and times in words, e.g. `Mon Jan 18 – Thu Jan 21, 2027 (all day)`), and an all-day event has `last_day` (end minus one day); when any all-day event is listed the result has a `note` saying so, and a second text block lists `title: when` per event (20 Dec). Reading the resource URI returns today's events for that calendar, not the raw ICS feed.
 
 Discovery and both tools respect each entry's `allowRoles`. Successful feeds are cached for 60 seconds. Missing or invalid feed URL configuration fails startup. Embedders supply the named environment values via `createApp(config, { calendarEnv, … })`.
 
@@ -351,9 +381,9 @@ Discovery and both tools respect each entry's `allowRoles`. Successful feeds are
 
 Set `MARS_CALENDAR_WRITE_URL` to the Apps Script deployment's HTTPS `/exec` URL without a query string, and `MARS_CALENDAR_WRITE_KEY` to its shared key. Deploy the script as the calendar operator with access to write the same calendar the ICS feed reads. If either value is missing, the tools report that calendar writes are not configured. A successful write clears the MCP's ICS caches; Google may take longer to refresh its feed.
 
-The `mars-2027` and `organizer` roles can use `calendar_create_event`, `calendar_update_event`, and `calendar_cancel_event`. All three take `requester_discord_id` and `requester_name`. For member-authenticated callers the ID must match the signed-in Discord account or registered agent owner. A service principal such as Chiba must supply the authenticated requester's ID and display name from the Discord interaction, not from the message body.
+The `mars-2027` and `organizer` roles can use `calendar_create_event`, `calendar_update_event`, and `calendar_cancel_event` (not `read-only` services). All three take `requester_discord_id` and `requester_name` (also accepted as `requesterId` and `requesterName`). A member's own ID is filled in when omitted. If the interaction host (`bridge` in `MARS_MCP_MOUNTS`) adds a `requesterProof` signed for the exact call, the signed Discord ID replaces whatever the model wrote and the name comes from Discord when not given. For member-authenticated callers the ID must match the signed-in Discord account or registered agent owner. A service principal such as Chiba must supply the authenticated requester's ID and display name from the Discord interaction, not from the message body.
 
-Create takes an `event` with `title`, `start`, `end`, `location`, and `description`. Start and end must be ISO 8601 timestamps with offsets, and end must be later than start. Update takes the returned `event_id` and a patch `event` containing the fields to change; cancel takes `event_id`. The Apps Script enforces that only the original requester can update or cancel a Chiba-created event. If the write cannot be confirmed, check the calendar before retrying.
+Create takes `title`, `start`, `end`, `location`, and `description`, either inside `event` or at the top level. Start and end are ISO 8601 timestamps with offsets; a time without an offset is read as Pacific time. End must be later than start. Errors name each missing field and show an example call. Update takes the returned `event_id` and a patch `event` containing the fields to change; cancel takes `event_id`. The Apps Script enforces that only the original requester can update or cancel a Chiba-created event. If the write cannot be confirmed, check the calendar before retrying.
 
 ## Archive and search Discord
 
@@ -368,8 +398,11 @@ Set `MARS_DISCORD_ARCHIVE_PATH` to enable the indexer on a private persistent vo
 | `MARS_DISCORD_ALL_CHANNELS` | `1` archives every channel, thread and forum post the bot can read, across all categories. `MARS_DISCORD_INCLUDED_CATEGORIES` then only sets the scope of ordinary service principals and the digest. Defaults to `0`. |
 | `MARS_DISCORD_SINCE` | ISO date or time. Messages before it are neither fetched nor kept, and threads archived before it are skipped. Unset keeps the whole history. |
 | `MARS_DISCORD_FULL_ACCESS_SERVICES` | JSON array of service-principal names that read every archived channel, private ones included. Other services keep the category/public scope. Defaults to `[]`. |
+| `MARS_DISCORD_NO_PRIVATE_SERVICES` | JSON array of service-principal names that keep the category/public scope minus `private` channels and threads (their digest view too). A name can't also be a full-access service. Defaults to `[]`. |
 | `MARS_DISCORD_AUDIENCE_ROLES` | JSON array of role ID strings. A channel @everyone can't read but these roles can is labelled `members`; anything narrower is `private`. Defaults to `[]`. |
 | `MARS_DISCORD_TIMEZONE` | IANA zone for `today`, `yesterday` and `this_week`. Defaults to `America/Los_Angeles`. |
+
+`discord_messages` and `discord_channels` take `period` as `today`, `yesterday`, `last_24h`, `last_7d`, `this_week` or `season`, and also the forms people write: `24h`, `last 24 hours`, `this week`, `last_week` (= `last_7d`), spans such as `12h`, `3d`, `2w`, `last_30d`, `this month`, an ISO date (that local day) or a range `2026-12-01..2026-12-18`. `since`/`until` take ISO dates or times (local time when there is no offset). `channels` and `authors` may be one string; `channel` and `author` are aliases. `discord_recent` defaults to the last 24 hours. Unknown values return an error that lists what works, with an example call.
 
 The indexer backfills eligible channels the bot can read, then polls incrementally. A channel is read only when Discord reports a newer last message. Discord REST has no edit/delete feed, so channels active in the last two days are re-read for that window every 10 minutes, and each channel is re-read down to its start every 6 hours, at most six per poll. Edits and deletions of older messages therefore appear within about 6 hours. Archived-thread listings are cached for 10 minutes. Initial backfills can take longer than the polling interval. Forum and media posts, voice and stage chat are indexed as threads or channels; DMs are not. Each poll also rewrites a `channel_info` table: name, parent, category, audience, and whether the channel is in the category/public scope (`scoped`). Local readers such as Chiba's jobs use it to stay within that scope.
 
@@ -377,7 +410,7 @@ The indexer backfills eligible channels the bot can read, then polls incremental
 
 `discord_recent {channels,since,before,limit?}` lists newest messages without requiring a text match. Specify 1–20 channel ID strings, an inclusive `since` and exclusive `before` as ISO timestamps with offsets. `limit` defaults to 50 (maximum 100); `truncated` means more visible messages matched the window.
 
-`discord_messages {period? | since?, until?, timezone?, channels?, authors?, query?, order?, limit?, cursor?, max_chars?}` reads visible messages in time order across every channel, thread and forum post, or a chosen few. `period` is `today`, `yesterday`, `last_24h` (the default), `last_7d`, `this_week` or `season`. `channels` takes names or IDs of channels, threads, forums or categories; a forum or category includes its posts and channels. `authors` takes Discord IDs or parts of display names, and `query` takes words. The text result is a compact transcript; the structured result adds IDs, links, `where` (`#forum › post`) and `audience`. When `truncated` is true, pass `next_cursor` back as `cursor`. `discord_channels {period?, since?, until?, active_only?, match?, limit?}` lists visible channels, busiest first, with counts, last activity, top posters and audience.
+`discord_messages {period? | since?, until?, timezone?, channels?, authors?, query?, order?, limit?, cursor?, max_chars?}` reads visible messages in time order across every channel, thread and forum post, or a chosen few. `period` is `today`, `yesterday`, `last_24h` (the default), `last_7d`, `this_week` or `season`. `channels` takes names or IDs of channels, threads, forums or categories; a forum or category includes its posts and channels. `authors` takes Discord IDs or parts of display names, and `query` takes words. The text result is a compact transcript; the structured result adds IDs, links, `where` (`#forum › post`) and `audience`. When `truncated` is true, pass `next_cursor` back as `cursor`. `discord_channels {period?, since?, until?, active_only?, match?, limit?}` lists visible channels, busiest first, with counts, last activity, top posters and audience. All four Discord read tools take `audience: "members"`, which leaves private channels out for a reader with wider access than the person it answers (Chiba, when nobody is identified); naming a private channel then gives "can't be read for this person", never an empty result (21 Dec). Its `by_channel` (and a last text line) rolls threads and forum posts up into their parent channel or forum, for "which channel is busiest" (20 Dec): `messages_total` = `messages_in_channel` + `messages_in_threads`, and `thread_count` is how many threads or posts had messages in the window (renamed 20 Dec from `messages`/`threads`, after `threads: 4` was read as four messages).
 
 For Discord members and their registered agents, all four tools check current guild membership, roles, and channel overwrites for **View Channel** and **Read Message History**. Private threads additionally require verified thread membership or **Manage Threads**. Permission lookups are cached for up to 15 seconds. Registered service agents and legacy service principals can read explicitly public channels and all bot-readable channels and threads (including bot-readable private threads) in included categories. The category filter and exclusions still apply to explicitly public channels. Only include categories whose bot-readable content may be shared with every configured service principal. The bot token and SQLite database are private operator data.
 
@@ -562,4 +595,4 @@ The role-gated file was also exercised through the running helper: the mapped-ro
 
 ## Lights
 
-Set `MARS_LIGHTS_SOCKET` to a Unix socket served by a local lights bridge (on saturn: `saturn-lights-bridge`, which passes `GET /lights` and `POST /lights/<id>` with `on`, `brightness`, `color`, `temp` or `scene` to the saturn app). Discord members and services holding `mars-2027` or `organizer` then get `lights_list {include_scenes?}` and `lights_set {lights, on?, brightness?, color?, temp?, scene?}`. Lights and scenes are named case-insensitively, `["all"]` means every light, colors may be `#rrggbb` or a few names, and temp may be kelvin or `warm`/`neutral`/`cool`. Changes are limited to 60 a minute overall and 20 a minute per caller. Each change is logged as `[mars-mcp] lights <id> <fields> by member:<discord id>|service:<name>`. Schedules, renaming and discovery stay in the bridge's app.
+Set `MARS_LIGHTS_SOCKET` to a Unix socket served by a local lights bridge (on saturn: `saturn-lights-bridge`, which passes `GET /lights` and `POST /lights/<id>` with `on`, `brightness`, `color`, `temp` or `scene` to the saturn app). Discord members and services holding `mars-2027` or `organizer` then get `lights_list {light?, scenes?, include_scenes?}` and `lights_set {lights, on?, brightness?, color?, temp?, scene?, speed?, segments?, gradient?, fade_min?, identify?}` (`lights` may be one name; `light` and `name` are aliases; `read-only` services get only `lights_list`). The arguments and words are the same as home-mcp's `lights_set` (gene's `~/dev/saturn/mcp`, whose tests compare the two): lights and scenes are named case-insensitively (a part of a name if it fits one), `["all"]` means every light, colors may be `#rrggbb` or names, temp may be kelvin, `warm`/`neutral`/`cool` or `warmer`/`cooler`, brightness may be relative (`"+10"`, `"dimmer"`), `on` may be `"toggle"`; segments, gradient, speed, fade_min and identify pass to the app, which answers what a light can't do. Engineer's page: `~/dev/saturn/docs/devices/lights.md`. Changes are limited to 60 a minute overall and 20 a minute per caller. Each change is logged as `[mars-mcp] lights <id> <fields> by member:<discord id>|service:<name>`. Schedules, renaming and discovery stay in the bridge's app.

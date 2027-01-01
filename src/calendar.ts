@@ -36,18 +36,84 @@ function pacificTimestamp(ms: number): string {
   return `${wallClock.toISOString().slice(0, -1)}${zone}`;
 }
 
+const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "Mon Jan 18" for a YYYY-MM-DD date (a calendar date, no zone involved). */
+function dayWords(date: string): string {
+  const d = new Date(`${date}T12:00:00Z`);
+  return `${WEEKDAY[d.getUTCDay()]} ${MONTH[d.getUTCMonth()]} ${d.getUTCDate()}`;
+}
+
+/** The day before a YYYY-MM-DD date. */
+export function previousDay(date: string): string {
+  return day(new Date(Date.parse(`${date}T12:00:00Z`) - DAY), true);
+}
+
+/**
+ * An event's span in words, Pacific. All-day: the feed's end date is exclusive, so the last day shown is end - 1:
+ * "Mon Jan 18 – Thu Jan 21, 2027 (all day)". Timed: "Sun Dec 20, 2026, 08:00–10:00 PT".
+ */
+export function eventWhen(start: string, end: string, allDay: boolean): string {
+  if (allDay) {
+    const last = end > start ? previousDay(end) : start;
+    const year = last.slice(0, 4);
+    if (last === start) return `${dayWords(start)}, ${year} (all day)`;
+    const first = start.slice(0, 4) === year ? dayWords(start) : `${dayWords(start)}, ${start.slice(0, 4)}`;
+    return `${first} – ${dayWords(last)}, ${year} (all day)`;
+  }
+  const [startDay, startTime] = [start.slice(0, 10), start.slice(11, 16)];
+  const [endDay, endTime] = [end.slice(0, 10), end.slice(11, 16)];
+  if (startDay === endDay) return `${dayWords(startDay)}, ${startDay.slice(0, 4)}, ${startTime}–${endTime} PT`;
+  return `${dayWords(startDay)} ${startTime} – ${dayWords(endDay)} ${endTime}, ${endDay.slice(0, 4)} PT`;
+}
+
 export interface CalendarRange { from: number; to: number }
 
-export function calendarRange(from: string, to: string): CalendarRange | undefined {
+export function calendarRange(from?: string, to?: string, now = Date.now()): CalendarRange | undefined {
   function boundary(value: string): number {
     if (dayPattern.test(value) && Number.isFinite(Date.parse(value)) && day(new Date(value), true) === value) {
       return pacificMidnight(value);
     }
     return timestamp.safeParse(value).success ? Date.parse(value) : NaN;
   }
-  const start = boundary(from), end = boundary(to);
+  // A missing start means today (Pacific); a missing end means a week after the start.
+  const start = from ? boundary(from) : calendarToday(now).from;
+  const end = to ? boundary(to) : start + 7 * DAY;
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 367 * DAY) return;
   return { from: start, to: end };
+}
+
+/** From today (or `from`) to about a year on: the range a word search covers when no end is given. */
+export function calendarSearchRange(from?: string, to?: string, now = Date.now()): CalendarRange | undefined {
+  if (to) return calendarRange(from, to, now);
+  const start = calendarRange(from, undefined, now);
+  return start && { from: start.from, to: start.from + 366 * DAY };
+}
+
+const FILLER = new Set(['a', 'an', 'and', 'at', 'the', 'of', 'on', 'in', 'is', 'to', 'for', 'when', 'what', 'mars', 'calendar', 'event', 'events', 'date', 'dates']);
+const plain = (value: string) => value.normalize('NFKD').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/**
+ * Events matching a caller's words. An event with every word wins; if none has them all, those with the most words
+ * (`partial`). Words match the start of a word either way ("official" finds "(Officially)", "weeks" finds "week").
+ */
+export function matchEvents(events: readonly CalendarEvent[], query: string): { events: CalendarEvent[]; partial: boolean } {
+  const all = plain(query).split(' ').filter(Boolean);
+  const words = all.filter(word => !FILLER.has(word));
+  const wanted = [...new Set(words.length ? words : all)];
+  if (!wanted.length) return { events: [], partial: false };
+  const near = (a: string, b: string) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+  const scored = events.map(event => {
+    const count = (value?: string) => { const have = plain(value ?? '').split(' '); return wanted.filter(word => have.some(item => near(word, item))); };
+    const title = count(event.title);
+    return { event, title: title.length, hits: new Set([...title, ...count(event.location), ...count(event.description)]).size };
+  }).filter(item => item.hits > 0);
+  const full = scored.filter(item => item.hits === wanted.length);
+  if (full.length) return { events: full.map(item => item.event), partial: false };
+  // Partly matching: title words only, so a long description can't match everything.
+  const best = Math.max(0, ...scored.map(item => item.title));
+  return { events: best ? scored.filter(item => item.title === best).map(item => item.event) : [], partial: best > 0 };
 }
 
 export function calendarToday(now = Date.now()): CalendarRange {
@@ -84,6 +150,12 @@ export interface CalendarEvent {
   start: string;
   end: string;
   allDay: boolean;
+  /** Same as allDay (snake_case for agents). */
+  all_day: boolean;
+  /** All-day events only: the last day the event covers (the feed's end date is exclusive: end minus one day). */
+  last_day?: string;
+  /** The event's days and times in words, Pacific: "Mon Jan 18 – Thu Jan 21, 2027 (all day)". */
+  when: string;
   location?: string;
   description?: string;
 }
@@ -146,6 +218,8 @@ export function createCalendar(url: string | undefined, fetchFeed = fetch, clock
         const endMs = instance.isFullDay ? pacificMidnight(end) : +instance.end;
         if (startMs >= range.to || endMs < range.from || (endMs === range.from && startMs !== endMs)) continue;
         events.push({ ms: startMs, title: text(instance.summary) ?? '', start, end, allDay: instance.isFullDay,
+          all_day: instance.isFullDay, ...(instance.isFullDay ? { last_day: end > start ? previousDay(end) : start } : {}),
+          when: eventWhen(start, end, instance.isFullDay),
           location: text(instance.event.location ?? event.location),
           description: text(instance.event.description ?? event.description) });
       }

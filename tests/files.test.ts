@@ -9,12 +9,14 @@ import { test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createApp } from '../src/app.js';
+import { AgentAuth } from '../src/agent-auth.js';
 import type { AuthConfig } from '../src/auth-types.js';
 import { parseSharedCsv, SharedFiles } from '../src/shared-files.js';
 
 const cohort = 'field-term';
 const writer = 'synthetic-files-writer';
 const reader = 'synthetic-files-reader';
+const excluded = 'synthetic-files-excluded';
 const digest = (token: string) => createHash('sha256').update(token).digest('hex');
 
 test('shared files survive restart, reject invalid paths and preserve previous CSV bytes', t => {
@@ -47,7 +49,7 @@ test('shared files survive restart, reject invalid paths and preserve previous C
   assert.throws(() => new SharedFiles(root, cohort, issuer), /Invalid shared file directory/);
 });
 
-test('browser OAuth protects rendered and raw files while only mars-agents can write through MCP', async t => {
+test('cohort members and their agents share versioned files through authenticated MCP', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mars-files-http-'));
   const server = createServer().listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -57,17 +59,20 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   const config: AuthConfig = { issuer: origin, resource: `${origin}/mcp`, databasePath: ':memory:',
     discordClientId: '1', discordClientSecret: 'secret', discordGuildId: '3', sessionTtl: 900, roleMap: { '55': cohort }, requiredRoles: ['27'],
     servicePrincipals: [{ name: 'mars-agents', tokenSha256: digest(writer), roles: [cohort] },
-      { name: 'reader', tokenSha256: digest(reader), roles: [cohort] }] };
+      { name: 'reader', tokenSha256: digest(reader), roles: [cohort] },
+      { name: 'excluded', tokenSha256: digest(excluded), roles: [cohort] }] };
   // '27' stands in for the Mars 2027 Discord role that MCP sign-in requires.
   let membership: string[] | null = ['27', '55'];
   const fetchDiscord: typeof fetch = async input => {
     const url = String(input);
     if (url.endsWith('/oauth2/token')) return Response.json({ access_token: 'test-discord-access' });
     if (url.endsWith('/users/@me')) return Response.json({ id: '42', username: 'Test Martian' });
+    if (url.endsWith('/guilds/3/members/44')) return Response.json({ roles: membership });
     assert.match(url, /users\/@me\/guilds\/\d+\/member$/);
     return membership ? Response.json({ roles: membership }) : new Response(null, { status: 404 });
   };
-  const { app, store, provider } = createApp(config, { filesPath: join(dir, 'files'), cohortRole: cohort, fetchDiscord });
+  config.discordBotToken = 'fixture-bot';
+  const { app, store, provider } = createApp(config, { filesPath: join(dir, 'files'), cohortRole: cohort, filesExcludedServices: ['excluded'], fetchDiscord });
   server.on('request', app);
   t.after(async () => { await once(server.close(), 'close'); store.close(); rmSync(dir, { recursive: true }); });
   async function connect(token: string) {
@@ -83,9 +88,33 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   const markdown = '# Welcome\n\n| Item | Detail |\n|---|---|\n| Water | Bring some |\n\n<script>blocked()</script>\n\n[Bad](javascript:blocked())';
   const welcome = { name: 'welcome.md', text: markdown };
   assert.equal((await viewer.callTool({ name: 'files_write', arguments: welcome })).isError, true);
-  assert.equal((await cohortMember.callTool({ name: 'files_write', arguments: welcome })).isError, true);
+  const second = { guildId: '3', subject: '44', username: 'Second', roles: [cohort], membershipAt: Math.floor(Date.now() / 1000) };
+  const other = await connect(provider.issueAccess('test', second).access_token);
+  const agents = new AgentAuth(store, config, fetchDiscord);
+  const personal = await connect(agents.register(second, { name: 'notes', kind: 'member', credential: 'pat', roles: [] }).credential);
+  const name = 'official.md';
+  const first = { name, text: '# Official\n## Kitchen\nWater here', discordUserId: '999' };
+  assert.equal((await cohortMember.callTool({ name: 'files_write', arguments: first })).structuredContent?.discordUserId, '42');
+  const read = await other.callTool({ name: 'files_read', arguments: { name } });
+  assert.equal(read.structuredContent?.version, 1);
+  assert.equal((await other.callTool({ name: 'files_write', arguments: first })).isError, true);
+  const edit = { name, text: '# Official\n## Kitchen\nBring water', expectedVersion: 1 };
+  assert.equal((await other.callTool({ name: 'files_write', arguments: edit })).structuredContent?.version, 2);
+  const stale = await cohortMember.callTool({ name: 'files_write', arguments: { ...edit, text: 'lost' } });
+  assert.equal(stale.isError, true);
+  assert.match(JSON.stringify(stale.content), /version conflict.*current version is 2/i);
+  const search = { name: 'files_search', arguments: { query: 'kitchen' } };
+  assert.deepEqual((await personal.callTool(search)).structuredContent?.matches,
+    [{ name, version: 2, heading: 'Kitchen', excerpt: edit.text }]);
+  assert.equal((await personal.callTool({ name: 'files_delete', arguments: { name, expectedVersion: 2, discordUserId: '999' } })).structuredContent?.version, 3);
+  assert.deepEqual((await other.callTool(search)).structuredContent?.matches, []);
+  assert.equal((await cohortMember.callTool({ name: 'files_restore', arguments: { name, version: 1, expectedVersion: 3 } })).structuredContent?.version, 4);
+  assert.equal((await personal.callTool({ name: 'files_read', arguments: { name } })).structuredContent?.text, first.text);
+  const history = await other.callTool({ name: 'files_history', arguments: { name } });
+  assert.deepEqual((history.structuredContent?.versions as { editor: string }[]).map(v => v.editor), ['42', '44', '44', '42']);
   const saved = await agent.callTool({ name: 'files_write', arguments: { ...welcome, discordUserId: '42' } });
   assert.equal(saved.structuredContent?.webViewLink, origin + '/files/welcome.md');
+  assert.equal(saved.structuredContent?.editor, 'service:mars-agents');
   const csv = 'Name,Time\nSynthetic,10:00\n"<img>",11:00\n';
   const arrivals = { name: 'arrivals.csv', text: csv };
   assert.ok(!(await agent.callTool({ name: 'files_write', arguments: arrivals })).isError);
@@ -97,9 +126,17 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   assert.equal((await viewer.readResource({ uri })).contents[0]?.text, markdown);
   const visitorToken = provider.issueAccess('test', { guildId: '3', subject: '43', username: 'Other', roles: ['member'], membershipAt: Math.floor(Date.now() / 1000) }).access_token;
   const visitor = await connect(visitorToken);
+  assert.equal((await visitor.callTool({ name: 'files_write', arguments: { name: 'outside.md', text: 'no' } })).isError, true);
+  assert.equal((await visitor.callTool(search)).isError, true);
   assert.equal((await visitor.callTool({ name: 'files_read', arguments: { name: 'welcome.md' } })).isError, true);
   assert.deepEqual((await visitor.listResources()).resources, []);
   await assert.rejects(visitor.readResource({ uri }), /Resource not found/);
+  const heldOut = await connect(excluded);
+  for (const [name, args] of [['files_list', {}], ['files_read', { name: 'welcome.md' }], ['files_search', { query: 'water' }]] as const) {
+    assert.equal((await heldOut.callTool({ name, arguments: args })).isError, true, name);
+  }
+  assert.deepEqual((await heldOut.listResources()).resources, []);
+  await assert.rejects(heldOut.readResource({ uri }), /Resource not found/);
 
   const browse = (path: string, cookie?: string) => fetch(origin + path, { redirect: 'manual', headers: cookie ? { Cookie: cookie } : {} });
   async function login(returnPath: string) {
@@ -136,6 +173,15 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   const raw = await browse('/files/arrivals.csv/raw', cookie);
   assert.match(raw.headers.get('content-disposition')!, /^attachment; filename="arrivals.csv"/);
   assert.equal(await raw.text(), csv);
+  const append = { name: arrivals.name, cells: ['Later', '12:00'], expectedVersion: 1 };
+  assert.equal((await other.callTool({ name: 'files_append_row', arguments: append })).structuredContent?.version, 2);
+  assert.equal((await personal.callTool({ name: 'files_append_row', arguments: append })).isError, true);
+  // The owner has written twice and their agent has deleted once.
+  for (let i = 0; i < 17; i++) {
+    assert.equal((await other.callTool({ name: 'files_write', arguments: { name: `entry-${i}.md`, text: 'ok' } })).structuredContent?.version, 1);
+  }
+  const limited = await personal.callTool({ name: 'files_write', arguments: { name: 'limited.md', text: 'no' } });
+  assert.match(JSON.stringify(limited.content), /Edit limit/);
   assert.equal((await browse('/files/%2E%2E%2Fwelcome.md', cookie)).status, 404);
   assert.equal((await browse('/auth/me', cookie)).status, 401, 'browser cookie is not an MCP bearer');
 
@@ -156,4 +202,8 @@ test('browser OAuth protects rendered and raw files while only mars-agents can w
   config.discordGuildId = '4';
   assert.match(await (await browse('/files', cookie)).text(), /Sign in with Discord/);
   await assert.rejects(provider.verifyAccessToken(memberToken), /Invalid or expired/);
+  config.discordGuildId = '3';
+  const afterExpiry = Date.now() + 901_000;
+  t.mock.method(Date, 'now', () => afterExpiry);
+  await assert.rejects(cohortMember.callTool({ name: 'files_write', arguments: { name: 'expired.md', text: 'no' } }), /invalid_token|expired/i);
 });

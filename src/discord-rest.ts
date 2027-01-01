@@ -47,6 +47,8 @@ interface ChannelScope {
   allChannels?: boolean;
   /** Service names that read every archived channel; other services keep the category/public scope. */
   fullServices?: ReadonlySet<string>;
+  /** Service names that keep the category/public scope minus private channels and threads (read-only agents). */
+  noPrivateServices?: ReadonlySet<string>;
   /** Discord role IDs that make a channel "members" rather than "private" when @everyone cannot read it. */
   audienceRoles?: readonly string[];
   /** ISO time: threads archived before it cannot hold newer messages and are skipped. */
@@ -263,7 +265,9 @@ export class DiscordRest {
   /** A service's channels: everything archived for a full-access service, otherwise the category/public scope. */
   async serviceChannels(name?: string): Promise<ReadonlyMap<string, string>> {
     const snapshot = await this.guildSnapshot();
-    return name !== undefined && this.scope.fullServices?.has(name) ? snapshot.botChannels : snapshot.serviceChannels;
+    if (name !== undefined && this.scope.fullServices?.has(name)) return snapshot.botChannels;
+    if (name === undefined || !this.scope.noPrivateServices?.has(name)) return snapshot.serviceChannels;
+    return new Map([...snapshot.serviceChannels].filter(([id]) => (snapshot.info.get(id)?.audience ?? 'private') !== 'private'));
   }
 
   /** Names, parents, categories, audiences and newest message IDs of every archived channel and thread. */

@@ -11,7 +11,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createApp } from '../src/app.js';
 import { hash, now } from '../src/auth-store.js';
 import type { AuthConfig } from '../src/auth-types.js';
-import { calendarRange, calendarToday, createCalendar } from '../src/calendar.js';
+import { calendarRange, calendarSearchRange, calendarToday, createCalendar, eventWhen, matchEvents, type CalendarEvent } from '../src/calendar.js';
 import { DiscordArchive, discordArchiveEnvironment } from '../src/discord-archive.js';
 import { DiscordDigest, discordDigestEnvironment } from '../src/discord-digest.js';
 import { createPeopleNames } from '../src/people-names.js';
@@ -150,6 +150,17 @@ test('calendar recurrence honors DST, exclusions, moved and cancelled instances,
     ['Moved meeting', '2025-03-24T15:30:00.000-07:00', '2025-03-24T17:00:00.000-07:00'],
   ]);
   assert.deepEqual(result.events.map(event => event.allDay), [false, true, false, false, true, false]);
+  // All-day events say their last day (the feed's end is exclusive) and every event says its span in words.
+  assert.deepEqual(result.events.map(event => event.all_day), [false, true, false, false, true, false]);
+  assert.deepEqual(result.events.filter(event => event.all_day).map(event => [event.last_day, event.when]),
+    [['2025-03-09', 'Sat Mar 8 – Sun Mar 9, 2025 (all day)'], ['2025-03-16', 'Sat Mar 15 – Sun Mar 16, 2025 (all day)']]);
+  assert.equal(result.events[0]!.last_day, undefined);
+  assert.equal(result.events[0]!.when, 'Sun Mar 2, 2025, 09:00–10:00 PT');
+  assert.equal(eventWhen('2027-01-18', '2027-01-22', true), 'Mon Jan 18 – Thu Jan 21, 2027 (all day)');
+  assert.equal(eventWhen('2027-01-11', '2027-01-12', true), 'Mon Jan 11, 2027 (all day)');
+  assert.equal(eventWhen('2026-12-30', '2027-01-02', true), 'Wed Dec 30, 2026 – Fri Jan 1, 2027 (all day)');
+  assert.equal(eventWhen('2026-12-21T15:45:00.000-08:00', '2026-12-22T01:00:00.000-08:00', false),
+    'Mon Dec 21 15:45 – Tue Dec 22 01:00, 2026 PT');
   assert.equal(result.events.at(-1)?.location, 'Hall');
   assert.deepEqual((await calendar(calendarRange('2025-03-09', '2025-03-10')!)).events.map(e => e.title), ['Open house', 'Weekly meeting']);
   clock += 60_000;
@@ -159,6 +170,28 @@ test('calendar recurrence honors DST, exclusions, moved and cancelled instances,
   assert.equal(new Date(today.from).toISOString(), '2025-03-09T08:00:00.000Z');
   assert.equal(new Date(today.to).toISOString(), '2025-03-10T07:00:00.000Z');
   assert.equal(calendarRange('2025-02-30', '2025-03-10'), undefined);
+  const now = Date.parse('2025-03-05T20:00:00Z');
+  assert.deepEqual(calendarRange(undefined, undefined, now), { from: calendarToday(now).from, to: calendarToday(now).from + 7 * 86400000 });
+  assert.equal(calendarRange('2025-03-02', undefined)!.to - calendarRange('2025-03-02', undefined)!.from, 7 * 86400000);
+});
+
+test('calendar word search finds events by any wording and says when it only partly matched', () => {
+  const event = (title: string, description?: string): CalendarEvent => ({ title, start: '2027-01-11', end: '2027-01-12',
+    allDay: true, all_day: true, when: '', ...(description ? { description } : {}) });
+  const events = [event('Mars (Officially) Begins'), event('Colab Camp Immersion 1'), event('Colab Camp Immersion 2'),
+    event('Winter solstice', 'A camp fire, the official start of winter')];
+  const titles = (query: string) => { const r = matchEvents(events, query); return [r.partial, ...r.events.map(e => e.title)]; };
+  assert.deepEqual(titles('immersion'), [false, 'Colab Camp Immersion 1', 'Colab Camp Immersion 2']);
+  assert.deepEqual(titles('Colab Camp immersion weeks'), [true, 'Colab Camp Immersion 1', 'Colab Camp Immersion 2']);
+  assert.deepEqual(titles('Mars officially begins'), [false, 'Mars (Officially) Begins']);
+  assert.deepEqual(titles('Mars 2027 official start date camp begins'), [true, 'Mars (Officially) Begins']);
+  assert.deepEqual(titles('fire'), [false, 'Winter solstice']);
+  assert.deepEqual(titles('thunder talk'), [false]);
+  const now = Date.parse('2025-03-05T20:00:00Z');
+  const wide = calendarSearchRange(undefined, undefined, now)!;
+  assert.equal(wide.from, calendarToday(now).from);
+  assert.equal(wide.to - wide.from, 366 * 86400000);
+  assert.equal(calendarSearchRange('nonsense'), undefined);
 });
 
 test('calendar catalog and tools share role gating and redact the secret URL and upstream errors', async t => {
@@ -194,6 +227,20 @@ test('calendar catalog and tools share role gating and redact the secret URL and
   const listing = await allowed.callTool({ name: 'calendar_events', arguments: { from: '2025-03-02', to: '2025-03-03' } });
   assert(!listing.isError);
   assert.match(JSON.stringify(listing.structuredContent), /Weekly meeting/);
+  assert.match((listing.content as Array<{ text: string }>)[1]!.text, /^Weekly meeting: Sun Mar 2, 2025, 09:00–10:00 PT$/);
+  const allDayListing = await allowed.callTool({ name: 'calendar_events', arguments: { from: '2025-03-08', to: '2025-03-09' } });
+  const allDayResult = allDayListing.structuredContent as { note?: string; calendars: Array<{ events: Array<{ last_day?: string; when: string }> }> };
+  assert.match(allDayResult.note ?? '', /last_day is the last day/);
+  assert.deepEqual(allDayResult.calendars[0]!.events.map(event => [event.last_day, event.when]), [['2025-03-09', 'Sat Mar 8 – Sun Mar 9, 2025 (all day)']]);
+  // The next events past the exclusive end are named, and a word search needs no range.
+  type After = { after_this_range?: Array<{ title: string; when: string }>; search?: string; calendars: Array<{ events: Array<{ title: string }> }> };
+  assert.equal((listing.structuredContent as After).after_this_range?.[0]?.title, 'Open house');
+  assert.match(JSON.stringify(listing.content), /Not in the range asked for, but next after it: Open house: Sat Mar 8/);
+  const searched = (await allowed.callTool({ name: 'calendar_events', arguments: { from: '2025-03-02', to: '2025-04-01', query: 'open houses' } })).structuredContent as After;
+  assert.deepEqual(searched.calendars[0]!.events.map(event => event.title), ['Open house', 'Open house']);
+  assert.equal(searched.after_this_range, undefined);
+  const nothing = (await allowed.callTool({ name: 'calendar_events', arguments: { from: '2025-03-02', to: '2025-04-01', query: 'thunder' } })).structuredContent as After;
+  assert.match(nothing.search ?? '', /No event matches/);
   const today = await allowed.callTool({ name: 'calendar_today' });
   assert(!today.isError, JSON.stringify(today));
   const native = await allowed.readResource({ uri });

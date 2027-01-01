@@ -142,6 +142,10 @@ test('trusted mounts require a current member and bind the exact requester, argu
   assert.match((await reader.read()).value!, /list_changed/);
   offline = true;
   t.mock.timers.tick(40_000);
+  // A failed listing keeps the last good tools for five minutes (21 Dec 2026), then drops them.
+  const kept = (await rpc(oauth)).tools.map((t: { name: string }) => t.name);
+  assert(kept.includes('cable__channel_create'));
+  t.mock.timers.tick(6 * 60_000);
   let notification = '';
   while (!notification.includes('list_changed')) {
     const chunk = await reader.read();

@@ -30,6 +30,7 @@ const { app, store, extensions, toolChanges } = createApp(config, {
   mountsEnv: process.env,
   filesPath: process.env.MARS_FILES_PATH?.trim() || undefined,
   cohortRole: process.env.MARS_FILES_ROLE?.trim() || undefined,
+  filesExcludedServices: process.env.MARS_FILES_EXCLUDED_SERVICES?.split(',').map(name => name.trim()).filter(Boolean),
   avatarDir: process.env.MARS_AVATAR_DIR?.trim() || undefined,
 });
 for (const warning of servicePrincipalWarnings(config)) console.warn(`[mars-mcp] ${warning}`);

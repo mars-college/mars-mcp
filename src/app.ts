@@ -27,15 +27,26 @@ import { extensionsTransport } from './extensions-mcp.js';
 import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
 import { createMounts } from './mounts.js';
+import { fetchGuildMember } from './discord-membership.js';
 import { createDriveTools, registerDriveTools } from './drive-tools.js';
 import { registerLightsTools, type Lights } from './lights.js';
 
 const VERSION = '0.1.0';
+
+/** The arguments of the tools/call in this HTTP body that carries this exact requester proof, as sent. */
+function rawToolArguments(body: unknown, name: string, proof: string): Record<string, unknown> | undefined {
+  for (const message of Array.isArray(body) ? body : [body]) {
+    const params = message?.method === 'tools/call' ? message.params : undefined;
+    const args = params?.arguments;
+    if (params?.name === name && args && typeof args === 'object' && !Array.isArray(args) && args.requesterProof === proof) return args;
+  }
+  return undefined;
+}
 const SERVICE = 'mars-mcp';
 const SCOPES = ['mars.read'];
 
 export function createApp(config: AuthConfig, options: MarsResourceOptions & IntegrationOptions & {
-  fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string;
+  fetchDiscord?: typeof fetch; filesPath?: string; cohortRole?: string; filesExcludedServices?: readonly string[];
   discordArchive?: DiscordArchive;
   peopleNamesEnv?: NodeJS.ProcessEnv;
   fetchCalendarWrite?: typeof fetch;
@@ -51,7 +62,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     for (const resource of catalog) resource.calendar?.invalidate();
   }, options.fetchCalendarWrite);
   const peopleNames = createPeopleNames(options.peopleNamesEnv ?? {});
-  const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer) : undefined;
+  const files = options.filesPath ? new SharedFiles(options.filesPath, options.cohortRole ?? 'mars-2027', config.issuer,
+    new Set(options.filesExcludedServices?.map(name => `service:${name}`))) : undefined;
   const avatars = options.avatarDir ? characterAvatars(options.avatarDir, config.issuer) : undefined;
   if (files && catalog.some(resource => resource.metadata.uri.startsWith('mars://files/'))) {
     throw new Error('The mars://files/ resource namespace is reserved for shared files');
@@ -68,6 +80,10 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     catalogChanged: () => toolChanges?.changed(),
   }) : undefined;
   const agents = new AgentAuth(store, config, options.fetchDiscord);
+  const memberName = async (id: string) => {
+    const member = await fetchGuildMember(options.fetchDiscord ?? fetch, config, id);
+    return member ? (member.nick || member.user?.global_name || member.user?.username || null) : null;
+  };
   const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
   app.disable('x-powered-by');
@@ -155,7 +171,11 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
       if (files) registerFileTools(server, req.auth!, files);
       registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
       if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
-      registerCalendarWrites(server, req.auth!, writeCalendar);
+      registerCalendarWrites(server, req.auth!, writeCalendar, {
+        verify: mounts ? (auth, op, args, proof) => mounts.verifyRequester(auth, op, args, proof) : undefined,
+        rawArguments: (op, proof) => rawToolArguments(req.body, op, proof),
+        nameOf: config.discordBotToken ? id => memberName(id) : undefined,
+      });
       registerDriveTools(server, req.auth!, drive);
       if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
       registerPeopleNames(server, req.auth!, peopleNames);

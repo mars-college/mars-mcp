@@ -7,6 +7,16 @@ export function isServicePrincipal(principal: AuthInfo): boolean {
     (typeof extra?.subject === 'string' && extra.subject.startsWith('service:'));
 }
 
+/**
+ * A service principal holding the role "read-only" (e.g. gene's house agent, saturn-agent) gets no write
+ * tools: no calendar writes, drive_write, lights_set or mounted writes. It reads with service scope.
+ */
+export const READ_ONLY_ROLE = 'read-only';
+export function isReadOnly(principal: AuthInfo): boolean {
+  const roles = principal.extra?.roles;
+  return isServicePrincipal(principal) && Array.isArray(roles) && roles.includes(READ_ONLY_ROLE);
+}
+
 export interface AuthConfig {
   issuer: string;
   resource: string;
