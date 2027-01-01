@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy mars-mcp from GitHub main
+
+[Service]
+Type=oneshot
+Environment=PATH=/data/mars/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/data/mars/src/mars-mcp/deploy/saturn-deploy
+TimeoutStartSec=900
+StandardOutput=append:/data/mars/logs/mars-mcp-deploy.log
+StandardError=inherit

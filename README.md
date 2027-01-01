@@ -560,6 +560,14 @@ authorization policy, persistent auth state, migration and rollback. Confirm
 the deployed revision and exercise real login and synthetic authorized reads
 before announcing readiness. Do not silently replace a working issuer.
 
+## Deploying to Saturn
+
+Push to `main`. CI runs, and within a couple of minutes of it passing Saturn builds that commit, restarts the server and checks it comes up. If it doesn't, Saturn puts the previous version back. A commit that changes nothing the server runs doesn't restart it.
+
+The checkout on Saturn is `/data/mars/src/mars-mcp`. Uncommitted edits there, or commits that aren't on GitHub, pause deploys until they are pushed; they are never overwritten. `cat /data/mars/state/mars-mcp-deploy/status` says what's running or why it's paused. To undo a deploy, revert the commit on `main`.
+
+To install the timer, copy `deploy/mars-mcp-deploy.service` and `.timer` into `~/.config/systemd/user/` and enable the timer.
+
 ## Private resources
 
 An operator may select a private catalog/root using the configuration above.

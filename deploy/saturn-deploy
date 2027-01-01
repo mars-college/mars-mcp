@@ -1,0 +1,112 @@
+#!/bin/bash
+# Keeps the running copy of mars-mcp on Saturn level with main on GitHub. Run every minute by mars-mcp-deploy.timer.
+#
+# It deploys main only after CI passes, and only onto a clean checkout that main moves forward. Uncommitted edits or
+# commits that aren't on GitHub yet hold the deploy; nothing in the checkout is ever overwritten. If the new version
+# doesn't come up, the old one goes back and that commit isn't tried again.
+# The current state is one line in $STATE/status.
+set -euo pipefail
+
+SRC=${MARS_MCP_SRC:-/data/mars/src/mars-mcp}
+STATE=${MARS_MCP_DEPLOY_STATE:-/data/mars/state/mars-mcp-deploy}
+REPO=${MARS_MCP_REPO:-mars-college/mars-mcp}
+HEALTH=${MARS_MCP_HEALTH:-http://127.0.0.1:4400/healthz}
+API=${MARS_MCP_API:-https://api.github.com}
+RESTART=${MARS_MCP_RESTART:-systemctl --user restart mars-mcp.service}
+
+say() {
+  if [ "$*" != "$(cat "$STATE/status" 2>/dev/null)" ]; then
+    echo "$*" > "$STATE/status"
+    echo "$(date -Is) $*"
+  fi
+}
+
+# passed, waiting or failed
+ci() {
+  curl -fsS -m 20 "$API/repos/$REPO/commits/$1/check-runs?check_name=test" | jq -r '
+    [.check_runs[]] | if length == 0 or any(.status != "completed") then "waiting"
+    elif all(.conclusion == "success") then "passed" else "failed" end' || echo waiting
+}
+
+healthy() {
+  for _ in $(seq 30); do
+    sleep 1
+    curl -fsS -m 3 "$HEALTH" >/dev/null 2>&1 && return 0
+  done
+  return 1
+}
+
+# Copies contents in place, so files keep the checkout's own access rules.
+mirror() { rsync -rlc --delete --executability "$1/" "$2/"; }
+
+main() {
+  mkdir -p "$STATE"
+  exec 9> "$STATE/lock"
+  flock -n 9 || exit 0
+  cd "$SRC"
+  git fetch -q origin main
+  local have want short
+  have=$(git rev-parse HEAD)
+  want=$(git rev-parse origin/main)
+  short=${want:0:7}
+
+  if [ -n "$(git status --porcelain)" ]; then say "held: uncommitted edits in $SRC"; return; fi
+  if [ "$have" = "$want" ] && [ ! -e "$STATE/unfinished" ]; then say "current: $short"; return; fi
+  if ! git merge-base --is-ancestor "$have" "$want"; then
+    say "held: $(git rev-list --count "$want..$have") commit(s) on Saturn are not on GitHub"
+    return
+  fi
+  if [ "$want" = "$(cat "$STATE/failed" 2>/dev/null)" ]; then return; fi
+  case $(ci "$want") in
+    waiting) say "waiting for CI: $short"; return ;;
+    failed) echo "$want" > "$STATE/failed"; say "held: CI failed for $short"; return ;;
+  esac
+
+  # Build away from the running copy.
+  local build=$STATE/build old=$STATE/previous
+  rm -rf "$build" "$old"
+  mkdir -p "$build" "$old"
+  git archive "$want" | tar x -C "$build"
+  if ! (cd "$build" && npm ci --no-audit --no-fund && npm run build) > "$STATE/build.log" 2>&1; then
+    echo "$want" > "$STATE/failed"
+    say "held: $short did not build (see $STATE/build.log)"
+    return
+  fi
+
+  # Someone may have started editing during the build.
+  if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$have" ]; then
+    say "held: $SRC changed during the build"
+    return
+  fi
+  local deps=0
+  git diff --quiet "$have" "$want" -- package-lock.json || deps=1
+  if [ ! -e "$STATE/unfinished" ] && [ $deps = 0 ] && diff -rq "$build/dist" dist >/dev/null && git diff --quiet "$have" "$want" -- resources skills config; then
+    git merge -q --ff-only "$want"
+    say "current: $short"
+    return
+  fi
+
+  cp -a dist "$old/dist"
+  if [ $deps = 1 ]; then cp -a node_modules "$old/node_modules"; fi
+  # The commit moves last and the marker goes after the restart, so a deploy cut off partway is done again.
+  touch "$STATE/unfinished"
+  mirror "$build/dist" dist
+  if [ $deps = 1 ]; then mirror "$build/node_modules" node_modules; fi
+  git merge -q --ff-only "$want"
+  if $RESTART && healthy; then
+    rm -f "$STATE/unfinished"
+    echo "$(date -Is) $have -> $want" >> "$STATE/deployed.log"
+    say "current: $short"
+    return
+  fi
+  echo "$want" > "$STATE/failed"
+  git reset -q --keep "$have"
+  mirror "$old/dist" dist
+  if [ $deps = 1 ]; then mirror "$old/node_modules" node_modules; fi
+  $RESTART || true
+  rm -f "$STATE/unfinished"
+  if healthy; then say "held: $short did not start; put ${have:0:7} back"
+  else say "DOWN: $short did not start, and neither did ${have:0:7}"; exit 1; fi
+}
+
+main "$@"; exit
