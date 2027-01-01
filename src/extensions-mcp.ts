@@ -49,8 +49,8 @@ function registerCommunity(server: McpServer, auth: AuthInfo, extensions: Extens
 
 }
 
-export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown,
-  mounts?: Mounts, discovery?: Discovery): StreamableHTTPServerTransport {
+export function registerExtendedTools(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown,
+  mounts?: Mounts, discovery?: Discovery) {
   const actor = extensionActor(auth);
   if (actor && extensions) registerCommunity(server, auth, extensions, actor);
   const mounted = mounts?.forPrincipal(auth);
@@ -83,6 +83,12 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
     return { entries, tools };
   };
   if (discovery) registerDiscovery(server, discovery, catalog, community);
+  return { listIds, catalog };
+}
+
+export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown,
+  mounts?: Mounts, discovery?: Discovery): StreamableHTTPServerTransport {
+  const { listIds, catalog } = registerExtendedTools(server, auth, extensions, body, mounts, discovery);
   if (!listIds.size) return new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
   // McpServer registers tools from Zod, not JSON Schema. Publish the approved

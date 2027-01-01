@@ -12,6 +12,8 @@ Use `/mcp?tools=compact` for everyday tools plus discovery. Ask `search_mars_too
 
 `/mcp` and `/mcp?tools=full` list every tool your roles allow. Use the full list if your client has its own tool search or drops URL parameters. Both lists use the same `/mcp` OAuth resource. Old tool names still work directly. Services always get the full list.
 
+Search uses keywords by default. To also search by meaning, set `MARS_TOOL_SEARCH_EMBEDDINGS_URL` to a loopback HTTP(S) origin serving OpenAI-style `/v1/embeddings`. Set `MARS_TOOL_SEARCH_EMBEDDINGS_MODEL` and `MARS_TOOL_SEARCH_EMBEDDINGS_KEY_FILE` if the server needs a model name or bearer key. Search sends tool descriptions and queries to that local service. It uses keywords while the index warms or if the service is unavailable.
+
 ## Local setup
 
 Requirements: Node 22.13+ (use a maintained Node 22/24 LTS), npm, and Python 3.11+ for the optional helper. The scripts explicitly enable Node's SQLite API for runtimes where it is still experimental; an experimental-feature warning is expected on those versions.

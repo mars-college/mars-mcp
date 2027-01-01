@@ -23,8 +23,10 @@ import { createCalendarWriter, registerCalendarWrites } from './calendar-write.j
 import { registerDiscordDigest, type DiscordDigest } from './discord-digest.js';
 import { characterAvatars } from './character-avatars.js';
 import { Extensions, extensionsEnvironment } from './extensions.js';
-import { extensionsTransport } from './extensions-mcp.js';
-import { compactListing, captureToolHandlers, makerCache, type Discovery } from './discovery.js';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { extensionsTransport, registerExtendedTools } from './extensions-mcp.js';
+import { compactListing, captureToolHandlers, makerCache, searchDefinitions, type Discovery } from './discovery.js';
+import type { ToolEmbeddings } from './tool-embeddings.js';
 import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
 import { createMounts } from './mounts.js';
@@ -57,6 +59,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   extensionsEnv?: NodeJS.ProcessEnv;
   mountsEnv?: NodeJS.ProcessEnv;
   driveFolder?: string;
+  embeddings?: ToolEmbeddings;
 } = {}) {
   const catalog = loadMarsResources(options);
   const writeCalendar = createCalendarWriter(options.calendarEnv ?? {}, () => {
@@ -76,16 +79,59 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
   const store = new AuthStore(config.databasePath);
   const drive = createDriveTools({ folder: options.driveFolder, key: options.googleServiceAccountJson, fetchGoogle: options.fetchGoogle }, store);
   const toolChanges = options.extensionsEnv?.MARS_EXTENSIONS_TIER || options.mountsEnv?.MARS_MCP_MOUNTS ? new McpToolChanges() : undefined;
-  const mounts = createMounts(options.mountsEnv ?? {}, config, store, peopleNames, () => toolChanges?.changed(), options.fetchDiscord);
-  const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions, {
-    catalogChanged: () => toolChanges?.changed(),
-  }) : undefined;
+  function catalogChanged() {
+    toolChanges?.changed();
+    if (options.embeddings) void warmSearch(options.embeddings);
+  }
+  const mounts = createMounts(options.mountsEnv ?? {}, config, store, peopleNames, catalogChanged, options.fetchDiscord);
+  const extensions = extensionOptions ? new Extensions(store, config.issuer, extensionOptions, { catalogChanged }) : undefined;
   const agents = new AgentAuth(store, config, options.fetchDiscord);
   const memberName = async (id: string) => {
     const member = await fetchGuildMember(options.fetchDiscord ?? fetch, config, id);
     return member ? (member.nick || member.user?.global_name || member.user?.username || null) : null;
   };
   const maker = makerCache(memberName);
+
+  function registerCore(server: McpServer, auth: AuthInfo, body: unknown, compact: boolean): Discovery | undefined {
+    const handlers = compact ? captureToolHandlers(server, () => registerMarsTools(server)) : undefined;
+    if (!compact) registerMarsTools(server);
+    registerMarsResources(server, auth, catalog, files, options.discordDigest);
+    if (files) registerFileTools(server, auth, files);
+    registerIntegrationTools(server, auth, { ...integrationEnvironment(), ...options }, avatars?.upload);
+    if (options.discordArchive) registerDiscordSearch(server, auth, options.discordArchive);
+    registerCalendarWrites(server, auth, writeCalendar, {
+      verify: mounts ? (actor, op, args, proof) => mounts.verifyRequester(actor, op, args, proof) : undefined,
+      rawArguments: (op, proof) => rawToolArguments(body, op, proof),
+      nameOf: config.discordBotToken ? id => memberName(id) : undefined,
+    });
+    registerDriveTools(server, auth, drive);
+    if (options.discordDigest) registerDiscordDigest(server, auth, options.discordDigest);
+    registerPeopleNames(server, auth, peopleNames);
+    if (options.lights) registerLightsTools(server, auth, options.lights);
+    if (handlers) return { handlers, maker, embeddings: options.embeddings };
+  }
+
+  async function warmSearch(embeddings: ToolEmbeddings) {
+    // List definitions only. This server has no transport or credentials, and
+    // none of its handlers or tool names are reused to answer callers.
+    const server = new McpServer({ name: SERVICE, version: VERSION });
+    const scope = { token: '', clientId: 'catalog', scopes: [], extra: {
+      subject: '0'.repeat(18), roles: ['member', 'mars-2027', 'organizer', files?.role].filter(Boolean),
+    } };
+    try {
+      const discovery = registerCore(server, scope, undefined, true)!;
+      const listing = registerExtendedTools(server, scope, extensions, undefined, mounts, discovery);
+      const core = await searchDefinitions(discovery.handlers);
+      void embeddings.warm(core);
+      void embeddings.warm((await listing.catalog([])).tools);
+    } catch {
+      console.warn('[mars-mcp] Could not preload tool definitions; search will index them on demand.');
+    } finally {
+      await server.close();
+    }
+  }
+  if (options.embeddings) void warmSearch(options.embeddings);
+
   const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
   app.disable('x-powered-by');
@@ -171,21 +217,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
       server.server.setRequestHandler(CallToolRequestSchema, ({ params }, extra) =>
         fixture.call(params.name, params.arguments ?? {}, extra.signal));
     } else {
-      if (compact) discovery = { handlers: captureToolHandlers(server, () => registerMarsTools(server)), maker };
-      else registerMarsTools(server);
-      registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
-      if (files) registerFileTools(server, req.auth!, files);
-      registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
-      if (options.discordArchive) registerDiscordSearch(server, req.auth!, options.discordArchive);
-      registerCalendarWrites(server, req.auth!, writeCalendar, {
-        verify: mounts ? (auth, op, args, proof) => mounts.verifyRequester(auth, op, args, proof) : undefined,
-        rawArguments: (op, proof) => rawToolArguments(req.body, op, proof),
-        nameOf: config.discordBotToken ? id => memberName(id) : undefined,
-      });
-      registerDriveTools(server, req.auth!, drive);
-      if (options.discordDigest) registerDiscordDigest(server, req.auth!, options.discordDigest);
-      registerPeopleNames(server, req.auth!, peopleNames);
-      if (options.lights) registerLightsTools(server, req.auth!, options.lights);
+      discovery = registerCore(server, req.auth!, req.body, compact);
     }
     const transport = !fixture && (extensions || mounts || discovery)
       ? extensionsTransport(server, req.auth!, extensions, req.body, mounts, discovery)

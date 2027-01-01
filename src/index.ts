@@ -3,6 +3,7 @@ import { loadAuthConfig, discordConfigured, servicePrincipalWarnings } from './a
 import { DiscordArchive, discordArchiveEnvironment } from './discord-archive.js';
 import { DiscordDigest, discordDigestEnvironment } from './discord-digest.js';
 import { Lights, lightsEnvironment } from './lights.js';
+import { ToolEmbeddings, toolEmbeddingEnvironment } from './tool-embeddings.js';
 
 const host = process.env.BIND_HOST?.trim() || '127.0.0.1';
 const portValue = process.env.PORT?.trim() || '4400';
@@ -16,7 +17,9 @@ const discordArchive = archiveOptions ? new DiscordArchive(archiveOptions) : und
 const digestOptions = discordDigestEnvironment(process.env);
 if (digestOptions && !discordArchive) throw new Error('Discord digest requires MARS_DISCORD_ARCHIVE_PATH');
 const discordDigest = digestOptions && discordArchive ? new DiscordDigest(discordArchive, digestOptions) : undefined;
+const embeddingOptions = toolEmbeddingEnvironment(process.env);
 const { app, store, extensions, toolChanges } = createApp(config, {
+  embeddings: embeddingOptions && new ToolEmbeddings(embeddingOptions),
   resourceCatalogPath: process.env.MARS_RESOURCE_CATALOG?.trim() || undefined,
   resourceRoot: process.env.MARS_RESOURCE_ROOT?.trim() || undefined,
   googleServiceAccountJson: process.env.MARS_GOOGLE_SERVICE_ACCOUNT_JSON?.trim() || undefined,
