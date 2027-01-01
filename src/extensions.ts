@@ -335,8 +335,12 @@ export class Extensions {
     if (entry.state === 'approved' && entry.enabled) this.catalogChanged?.();
   }
 
-  published(): Tool[] {
-    return this.db.published().flatMap(entry => (entry.tools ?? []).map(tool => ({
+  publishedEntries(): ExtensionEntry[] {
+    return this.db.published();
+  }
+
+  published(entries = this.publishedEntries()): Tool[] {
+    return entries.flatMap(entry => (entry.tools ?? []).map(tool => ({
       name: extensionToolName(entry.slug, tool.name),
       description: `[Community] ${tool.description || entry.description}`,
       inputSchema: tool.inputSchema, outputSchema: tool.outputSchema,

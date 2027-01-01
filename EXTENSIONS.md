@@ -1,5 +1,7 @@
 # Community extensions
 
+On `/mcp?tools=compact`, `browse_community_tools` lists published extensions five at a time. Filter by `maker` (Discord display name) or `text`, and pass `nextPage` as `page` for more. Search an exact tool name with `search_mars_tools` for its arguments. All community tools use `run_mars_action`, even if described as read-only.
+
 ## Submit one
 
 1. Host a public HTTPS **Streamable HTTP MCP** endpoint. Implement `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`. Return all tools in one page. See [`scripts/extension-echo.mjs`](scripts/extension-echo.mjs) for a small server you can run with `node scripts/extension-echo.mjs`.

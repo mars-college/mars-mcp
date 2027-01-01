@@ -1,7 +1,8 @@
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { JSONRPCMessage, RequestId } from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, RequestId, Tool } from '@modelcontextprotocol/sdk/types.js';
+import { compactTools, registerDiscovery, runners, type Discovery } from './discovery.js';
 import { z } from 'zod';
 import { extensionActor, extensionAlias, ExtensionError, extensionSubmission, extensionToolName, type Extensions, type ExtensionActor } from './extensions.js';
 import type { Mounts } from './mounts.js';
@@ -48,7 +49,8 @@ function registerCommunity(server: McpServer, auth: AuthInfo, extensions: Extens
 
 }
 
-export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown, mounts?: Mounts): StreamableHTTPServerTransport {
+export function extensionsTransport(server: McpServer, auth: AuthInfo, extensions: Extensions | undefined, body: unknown,
+  mounts?: Mounts, discovery?: Discovery): StreamableHTTPServerTransport {
   const actor = extensionActor(auth);
   if (actor && extensions) registerCommunity(server, auth, extensions, actor);
   const mounted = mounts?.forPrincipal(auth);
@@ -56,10 +58,10 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
   const callNames = new Set<string>();
   for (const request of Array.isArray(body) ? body : [body]) {
     if (request?.method === 'tools/list' && (typeof request.id === 'number' || typeof request.id === 'string')) listIds.add(request.id);
-    if (request?.method === 'tools/call' && typeof request.params?.name === 'string' &&
-        (actor && extensions && extensionAlias.test(request.params.name) || mounted?.matches(request.params.name))) {
-      callNames.add(request.params.name);
-    }
+    if (request?.method !== 'tools/call') continue;
+    const params = request.params;
+    const name = discovery && runners.has(params?.name) ? params.arguments?.name : params?.name;
+    if (typeof name === 'string' && (actor && extensions && extensionAlias.test(name) || mounted?.matches(name))) callNames.add(name);
   }
   for (const name of callNames) {
     server.registerTool(name, { inputSchema: argsSchema }, async (args, extra) => {
@@ -71,6 +73,16 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
       }
     });
   }
+  const community = actor && extensions ? extensions : undefined;
+  const catalog = async (core: Tool[]) => {
+    const entries = community?.publishedEntries() ?? [];
+    const tools = [
+      ...core.filter(tool => !callNames.has(tool.name)),
+      ...(community?.published(entries) ?? []), ...(mounted ? await mounted.list() : []),
+    ];
+    return { entries, tools };
+  };
+  if (discovery) registerDiscovery(server, discovery, catalog, community);
   if (!listIds.size) return new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
 
   // McpServer registers tools from Zod, not JSON Schema. Publish the approved
@@ -78,10 +90,9 @@ export function extensionsTransport(server: McpServer, auth: AuthInfo, extension
   return new class extends StreamableHTTPServerTransport {
     override async send(message: JSONRPCMessage, options?: { relatedRequestId?: RequestId }) {
       if ('result' in message && listIds.has(message.id) && Array.isArray(message.result.tools)) {
-        return super.send({ ...message, result: { ...message.result, tools: [
-          ...message.result.tools.filter(tool => !callNames.has(tool.name)),
-          ...(actor && extensions ? extensions.published() : []), ...(mounted ? await mounted.list() : []),
-        ] } }, options);
+        const { tools } = await catalog(message.result.tools);
+        return super.send({ ...message, result: { ...message.result,
+          tools: discovery ? tools.filter(tool => compactTools.has(tool.name)) : tools } }, options);
       }
       return super.send(message, options);
     }

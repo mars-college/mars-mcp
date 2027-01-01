@@ -6,6 +6,12 @@ An authenticated MCP resource server for members' own agents. Express + TypeScri
 
 Members can also [submit community extensions](EXTENSIONS.md) when an operator enables the extension registry.
 
+## Choose a tool list
+
+Use `/mcp?tools=compact` for everyday tools plus discovery. Ask `search_mars_tools` what you want to do, then pass the match's `name` and `arguments` to the indicated `run_mars_read` or `run_mars_action`. For a working job, repeat the call with just `{"job":"<id>"}` as `arguments`.
+
+`/mcp` and `/mcp?tools=full` list every tool your roles allow. Use the full list if your client has its own tool search or drops URL parameters. Both lists use the same `/mcp` OAuth resource. Old tool names still work directly. Services always get the full list.
+
 ## Local setup
 
 Requirements: Node 22.13+ (use a maintained Node 22/24 LTS), npm, and Python 3.11+ for the optional helper. The scripts explicitly enable Node's SQLite API for runtimes where it is still experimental; an experimental-feature warning is expected on those versions.

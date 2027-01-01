@@ -4,6 +4,9 @@ import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import express, { type Express } from 'express';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { captureToolHandlers } from '../src/discovery.js';
+import { extensionsTransport } from '../src/extensions-mcp.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createApp } from '../src/app.js';
@@ -49,7 +52,9 @@ async function fixture(t: TestContext, tier: 'open' | 'agent' | 'human', roleTie
   const { app, extensions, provider, store, toolChanges } = createApp({ issuer, resource: `${issuer}/mcp`, databasePath: ':memory:',
     discordGuildId: guildId, discordClientId: '12', discordClientSecret: 'test', sessionTtl: 900, roleMap: {},
     servicePrincipals: [{ name: 'fixture', tokenSha256: hash(fakeService), roles: ['member', 'organizer'] }],
-  }, { extensionsEnv: { MARS_EXTENSIONS_TIER: tier, MARS_EXTENSIONS_LOOPBACK_URLS: JSON.stringify([url]),
+    discordBotToken: 'fixture',
+  }, { fetchDiscord: async () => Response.json({ roles: [], nick: 'Example Studio' }),
+    extensionsEnv: { MARS_EXTENSIONS_TIER: tier, MARS_EXTENSIONS_LOOPBACK_URLS: JSON.stringify([url]),
     MARS_EXTENSIONS_MODEL_URL: modelUrl, MARS_EXTENSIONS_CALLS_PER_MINUTE: '2', MARS_EXTENSIONS_ROLE_TIERS: roleTiers } });
   assert.ok(extensions);
   t.after(async () => { toolChanges?.close(); await extensions.close(); store.close(); });
@@ -59,8 +64,8 @@ async function fixture(t: TestContext, tier: 'open' | 'agent' | 'human', roleTie
   }
   const member = oauth('100', ['member']);
   const organizer = oauth('200', ['member', 'organizer']);
-  async function rpc(method: string, params?: object, token = member) {
-    const result = await fetch(`${origin}/mcp`, { method: 'POST', headers: {
+  async function rpc(method: string, params?: object, token = member, query = '') {
+    const result = await fetch(`${origin}/mcp${query}`, { method: 'POST', headers: {
       'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${token}`,
     }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
     assert.equal(result.status, 200);
@@ -75,6 +80,87 @@ async function fixture(t: TestContext, tier: 'open' | 'agent' | 'human', roleTie
     breakReview: () => { invalidResponse = true; },
   };
 }
+
+test('the compact listing selects 18 tools from a complete catalog without changing the full response', async t => {
+  const everyday = ['mars_lookup', 'discord_search', 'discord_channels', 'discord_messages', 'calendar_events',
+    'files_search', 'files_read', 'home__weather', 'home__power', 'lights_list', 'lights_set',
+    'cuelight__list_nodes', 'cuelight__play', 'people_preferred_name'];
+  const all = [...everyday, 'calendar_create_event', 'files_write', 'cable__lineup_add'];
+  const app = express();
+  app.post('/mcp', express.json(), async (req, res) => {
+    const server = new McpServer({ name: 'fixture', version: '1' });
+    const register = () => {
+      for (const name of all) server.registerTool(name, { description: name }, () => ({ content: [{ type: 'text', text: name }] }));
+    };
+    const compact = req.query.tools === 'compact';
+    const discovery = compact ? { handlers: captureToolHandlers(server, register), maker: async () => 'unknown' } : undefined;
+    if (!compact) register();
+    const transport = extensionsTransport(server, { clientId: 'fixture', scopes: [], token: '' }, undefined, req.body, undefined, discovery);
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+    await server.close();
+  });
+  const origin = await listen(t, app);
+  async function names(query: string) {
+    const response = await fetch(`${origin}/mcp${query}`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) });
+    return JSON.parse((await response.text()).match(/^data: (.*)$/m)![1]!).result.tools.map((tool: { name: string }) => tool.name);
+  }
+  assert.deepEqual(await names(''), all);
+  assert.deepEqual((await names('?tools=compact')).sort(),
+    [...everyday, 'search_mars_tools', 'run_mars_read', 'run_mars_action', 'browse_community_tools'].sort());
+});
+
+test('compact discovery shares full role checks and only attributes published extensions', async t => {
+  const f = await fixture(t, 'human');
+  const list = async (query: string, token = f.member) => (await f.rpc('tools/list', {}, token, query)).tools;
+  const call = (name: string, args = {}, token = f.member) => f.rpc('tools/call', { name, arguments: args }, token, '?tools=compact');
+  const full = await list('');
+  assert.deepEqual(await list('?tools=full'), full);
+  assert.deepEqual(await list('?tools=compact', f.fakeService), await list('', f.fakeService));
+  assert((await call('run_mars_action', { name: 'mars_lookup' }, f.fakeService)).isError);
+  const names = (tools: { name: string }[]) => tools.map(t => t.name);
+  assert(!names(full).includes('search_mars_tools'));
+  assert(!names(full).includes('run_mars_action'));
+  const compact = await list('?tools=compact');
+  assert.deepEqual(names(compact).sort(), ['mars_lookup', 'search_mars_tools', 'browse_community_tools', 'run_mars_read', 'run_mars_action'].sort());
+  assert.deepEqual(compact.find((t: { name: string }) => t.name === 'mars_lookup'), full.find((t: { name: string }) => t.name === 'mars_lookup'));
+  assert(compact.find((t: { name: string }) => t.name === 'run_mars_read').annotations.readOnlyHint);
+  assert(!compact.find((t: { name: string }) => t.name === 'run_mars_action').annotations.readOnlyHint);
+  for (const name of ['run_mars_read', 'run_mars_action']) {
+    for (const target of ['run_mars_read', 'run_mars_action', 'extension_review']) {
+      assert((await call(name, { name: target })).isError);
+    }
+  }
+  assert.match((await call('run_mars_action', { name: 'mars_lokup' })).content[0].text, /mars_lookup/);
+  assert.match((await call('run_mars_action', { name: 'extension_submit' })).content[0].text, /slug/);
+  assert((await call('run_mars_action', { name: 'mars_lookup', arguments: { topic: 42 } })).isError);
+  assert.match((await call('run_mars_action', { name: 'mars_lookup', arguments: { topic: 'about' } })).content[0].text, /off-grid/);
+  const search = async (query: string, token = f.member) => (await call('search_mars_tools', { query }, token)).structuredContent;
+  assert(!names((await search('extension_review')).matches).includes('extension_review'));
+  assert.equal((await search('extension_review', f.organizer)).matches[0].name, 'extension_review');
+  assert.match((await search('zzzzzzz')).suggestion, /browse_community_tools/);
+  await call('extension_submit', f.submission);
+  await f.extensions.cycle();
+  const pending = (await call('extensions_list')).structuredContent.extensions[0];
+  assert.equal(pending.state, 'pending');
+  assert.deepEqual((await call('browse_community_tools', {}, f.organizer)).structuredContent.extensions, []);
+  assert(!names((await search('ext_demo__echo')).matches).includes('ext_demo__echo'));
+  await call('extension_review', { slug: 'demo', revision: pending.revision, decision: 'approve' }, f.organizer);
+  const result = (await call('browse_community_tools', { maker: 'studio', text: 'echo' })).structuredContent;
+  assert.deepEqual(result.extensions, [{ name: 'Echo example', description: 'Echo a string.', maker: 'Example Studio',
+    tools: [{ name: 'ext_demo__echo', description: 'Echo text' }] }]);
+  assert.deepEqual((await call('browse_community_tools', { page: 2 })).structuredContent.extensions, []);
+  const match = (await search('ext_demo__echo')).matches[0];
+  assert.equal(match.maker, 'Example Studio');
+  assert.equal(match.run, 'run_mars_action');
+  assert.deepEqual(match.inputSchema, f.schema);
+  const input = { name: match.name, arguments: { text: 'hello' } };
+  assert.match((await call('run_mars_read', input)).content[0].text, /run_mars_action/);
+  assert.equal((await call('run_mars_action', input)).structuredContent.echoed.text, 'hello');
+  assert.equal((await call(match.name, input.arguments)).structuredContent.echoed.text, 'hello');
+});
 
 test('member submission, idle model review, organizer approval, and signed community invocation through HTTP', async t => {
   const f = await fixture(t, 'human');

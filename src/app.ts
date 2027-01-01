@@ -24,6 +24,7 @@ import { registerDiscordDigest, type DiscordDigest } from './discord-digest.js';
 import { characterAvatars } from './character-avatars.js';
 import { Extensions, extensionsEnvironment } from './extensions.js';
 import { extensionsTransport } from './extensions-mcp.js';
+import { compactListing, captureToolHandlers, makerCache, type Discovery } from './discovery.js';
 import { extensionsWebRouter } from './extensions-web.js';
 import { McpToolChanges } from './mcp-tool-changes.js';
 import { createMounts } from './mounts.js';
@@ -84,6 +85,7 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     const member = await fetchGuildMember(options.fetchDiscord ?? fetch, config, id);
     return member ? (member.nick || member.user?.global_name || member.user?.username || null) : null;
   };
+  const maker = makerCache(memberName);
   const provider = new MarsAuthProvider(store, config, agents, options.fetchDiscord);
   const app = express();
   app.disable('x-powered-by');
@@ -157,16 +159,20 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
     return bearer(req, res, next);
   };
   app.post('/mcp', mcpRate, authenticate, parseJson, async (req, res) => {
+    const compact = !res.locals.fixture && compactListing(req.auth!, req.query.tools);
     const server = new McpServer({ name: SERVICE, version: VERSION }, {
       capabilities: { tools: {} }, maxToolInputElements: 1024,
+      ...(compact && { instructions: 'Search with search_mars_tools before concluding Mars cannot do something. Use the run tool named in each match.' }),
     });
     const fixture = res.locals.fixture;
+    let discovery: Discovery | undefined;
     if (fixture) {
       server.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await fixture.list() }));
       server.server.setRequestHandler(CallToolRequestSchema, ({ params }, extra) =>
         fixture.call(params.name, params.arguments ?? {}, extra.signal));
     } else {
-      registerMarsTools(server);
+      if (compact) discovery = { handlers: captureToolHandlers(server, () => registerMarsTools(server)), maker };
+      else registerMarsTools(server);
       registerMarsResources(server, req.auth!, catalog, files, options.discordDigest);
       if (files) registerFileTools(server, req.auth!, files);
       registerIntegrationTools(server, req.auth!, { ...integrationEnvironment(), ...options }, avatars?.upload);
@@ -181,8 +187,8 @@ export function createApp(config: AuthConfig, options: MarsResourceOptions & Int
       registerPeopleNames(server, req.auth!, peopleNames);
       if (options.lights) registerLightsTools(server, req.auth!, options.lights);
     }
-    const transport = !fixture && (extensions || mounts)
-      ? extensionsTransport(server, req.auth!, extensions, req.body, mounts)
+    const transport = !fixture && (extensions || mounts || discovery)
+      ? extensionsTransport(server, req.auth!, extensions, req.body, mounts, discovery)
       : new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     // Deliberately avoid serializing transport exceptions or requests containing secrets.
     transport.onerror = () => console.error(`[${SERVICE}] MCP transport error`);

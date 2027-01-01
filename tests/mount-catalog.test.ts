@@ -122,10 +122,10 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     await Promise.all(clients.map(c => c.close()));
     toolChanges?.close(); http.closeAllConnections(); http.close(); store.close();
   });
-  async function connect(token: string) {
+  async function connect(token: string, url = endpoint) {
     const client = new Client({ name: 'catalog', version: '1' });
     clients.push(client);
-    await client.connect(new StreamableHTTPClientTransport(endpoint, {
+    await client.connect(new StreamableHTTPClientTransport(url, {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
     }));
     return client;
@@ -164,6 +164,15 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   }
   assert(!(await signed(chiba, 'cable__channels')).isError);
   assert(!(await member.callTool({ name: 'cuelight__list_releases' })).isError);
+  const compact = await connect(oauth(['mars-2027']), new URL('?tools=compact', endpoint));
+  assert.deepEqual(await catalog(compact), ['cuelight__list_nodes', 'cuelight__play']);
+  const run = (name: string, target: string) => compact.callTool({ name, arguments: { name: target, arguments: targetScreen } });
+  assert((await run('run_mars_read', tune)).isError);
+  assert((await run('run_mars_action', playing)).isError);
+  assert.deepEqual((await run('run_mars_read', playing)).structuredContent, report);
+  assert(!(await compact.callTool({ name: 'cuelight__list_releases' })).isError);
+  const hidden = await compact.callTool({ name: 'search_mars_tools', arguments: { query: 'cuelight__screenshot' } });
+  assert(!JSON.stringify(hidden).includes('cuelight__screenshot'));
   assert(!(await organizer.callTool({ name: 'cuelight__screenshot' })).isError);
   roles = ['1'];
   assert((await organizer.callTool({ name: 'cuelight__screenshot' })).isError);
@@ -188,7 +197,9 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
     assert.doesNotMatch(JSON.stringify(record), /omit from receipt/);
   }
   assert.deepEqual(calls, ['cable__channels:service:openclaw:organizer','cuelight__list_releases:oauth:member',
+    'cable__now_playing:oauth:member','cuelight__list_releases:oauth:member',
     'cuelight__screenshot:oauth:organizer','cable__channels:eval:member','cable__channels:eval:member','cuelight__list_nodes:eval:member']);
+  const beforeLifecycle = calls.length;
   const mountsEnv = { ...env, MARS_MCP_EVAL: JSON.stringify({
     tokenSha256: hash(temporary), publicKey, memberId, expiresAt: now() + 300, lifecycle: true }) };
   // Even with AUTH_DATABASE_PATH=:memory: the production entrypoint cannot
@@ -223,7 +234,7 @@ test('SDK discovery and calls isolate mounted grants, verified hosts and outages
   assert((await signed(lifecycle, remove, { channelId, version: 3 })).isError);
   assert(!(await signed(lifecycle, remove, { channelId, version: 2 })).isError);
   assert((await signed(lifecycle, remove, { channelId, version: 2 })).isError);
-  assert.deepEqual(calls.slice(6), [create, retire, remove].map(name => `${name}:eval:member`));
+  assert.deepEqual(calls.slice(beforeLifecycle), [create, retire, remove].map(name => `${name}:eval:member`));
   const hostTools = (await chiba.listTools()).tools;
   for (const [name, args, hints] of [[tune, selection, annotations.tune], [playing, targetScreen, annotations.now_playing]] as const) {
     const tool = hostTools.find(t => t.name === name)!;

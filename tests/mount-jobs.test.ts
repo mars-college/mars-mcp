@@ -70,7 +70,7 @@ test('slow mounted calls become jobs: checkable, never duplicated, and honest ab
     const bound = server.address(); assert(bound && typeof bound !== 'string');
     const stop = async () => { toolChanges?.close(); await extensions?.close(); server.closeAllConnections(); server.close(); store.close(); };
     const rpc = async (token: string, name?: string, args?: object) => {
-      const response = await fetch(`http://127.0.0.1:${bound.port}/mcp`, { method: 'POST', headers: {
+      const response = await fetch(`http://127.0.0.1:${bound.port}/mcp${name === 'run_mars_action' ? '?tools=compact' : ''}`, { method: 'POST', headers: {
         Authorization: `Bearer ${token}`, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: name ? 'tools/call' : 'tools/list', params: name ? { name, arguments: args } : {} }) });
       assert.equal(response.status, 200);
@@ -152,6 +152,13 @@ test('slow mounted calls become jobs: checkable, never duplicated, and honest ab
   const refused = body(await app.rpc(service, 'cable__lineup_add', signed({ channel: 'DooM tv', webUrl: 'https://example.org/refused' })));
   assert.equal(refused.status, 'working');
   await sleep(4000);
+  const run = (args: object) => app.rpc(oauth, 'run_mars_action', { name: 'cable__lineup_add', arguments: args });
+  delayMs = 800;
+  const wrapped = body(await run({ channel: 'Test', webUrl: 'https://example.org/clip' }));
+  assert.equal(wrapped.status, 'working');
+  assert.equal(body(await run({ job: wrapped.job })).status, 'working');
+  await sleep(600);
+  assert.equal(body(await run({ job: wrapped.job })).status, 'done');
   const refusedCheck = body(await app.rpc(service, 'cable__lineup_add', { job: refused.job }));
   assert.deepEqual([refusedCheck.status, refusedCheck.error], ['failed', 'webUrl: the site refused the import']);
 
